@@ -1,0 +1,40 @@
+From: nyymi <nyymi@nyyminen.es>
+Subject: [PATCH] power: pro1x-charger-icl: charging enabled again when found off
+
+Charging stopped now and then until `echo 1 > charging_enabled` (Pro1X
+on the charger for hours, 2026-11/12).  The poll now sets the charge
+enable bit again when it finds it off and charging_enabled did not ask
+for that, and logs it with the charger state; an unplug is logged too
+(it was dev_dbg), so a stop can be told from a replug.
+
+Ours, on top of moWerk's 0017/0040 and charger-awake-switch.
+---
+--- a/drivers/power/supply/pro1x-charger-icl.c
++++ b/drivers/power/supply/pro1x-charger-icl.c
+@@ -244,7 +244,7 @@
+ 
+ 	if (!(pp & USE_USBIN)) {
+ 		if (c->present)
+-			dev_dbg(c->dev, "input removed\n");
++			dev_info(c->dev, "input removed\n");
+ 		c->present = false;
+ 		pro1x_usb_update(c, was_present, 0);
+ 		c->applied_ma = 0;
+@@ -296,6 +296,17 @@
+ 				dev_info(c->dev, "charger state %u\n", st);
+ 			c->last_state = st;
+ 			rd(c, CHGR_ENABLE_CMD, &en);
++			/*
++			 * The enable bit found off without charging_enabled asking:
++			 * charging stopped until `echo 1 > charging_enabled`.  Set it
++			 * again, as that write does.
++			 */
++			if (!(en & CHGR_ENABLE) && !c->user_disabled) {
++				regmap_update_bits(c->map, c->base + CHGR_ENABLE_CMD,
++						   CHGR_ENABLE, CHGR_ENABLE);
++				dev_info(c->dev, "charging was switched off (state %u), enabled again\n", st);
++				en |= CHGR_ENABLE;
++			}
+ 			if (st == CHGR_STATE_DISABLED && (en & CHGR_ENABLE) && !c->recovered &&
+ 			    !c->user_disabled) {
+ 				c->recovered = true;

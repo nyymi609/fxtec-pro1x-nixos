@@ -14,3 +14,8 @@ CONFIG_V4L2_FLASH_LED_CLASS=m
 CONFIG_UHID=y
 # Elecom's quirks, the Relacon's extra buttons among them.
 CONFIG_HID_ELECOM=m
+# Compressed swap in RAM (zramSwap in the host config): without it every
+# boot waited 90 s for /dev/zram0 and went on without swap (2026-12-02).
+CONFIG_ZRAM=m
+CONFIG_ZRAM_BACKEND_ZSTD=y
+CONFIG_ZRAM_BACKEND_LZ4=y

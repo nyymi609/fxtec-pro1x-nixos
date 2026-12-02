@@ -80,6 +80,9 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "qsee-supplicant.service" ];
         after = [ "qsee-supplicant.service" ];
+        # Restarting pro1x-fpd loads mafp afresh too: INIT only works on a
+        # new instance (a restart of the daemon alone left it unusable)
+        partOf = [ "pro1x-fpd.service" ];
         serviceConfig = {
           Type = "notify";
           NotifyAccess = "main";

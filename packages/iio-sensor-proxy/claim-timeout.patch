@@ -1,0 +1,69 @@
+iio-sensor-proxy: a claim answered without a first reading after 2 s; sensors
+claimed during startup started
+
+Claim() returns only once the sensor's first reading arrives. The Pro1X's
+light sensor (TXC PA22A on the ADSP, on-change) reports only when the light
+changes: in steady light Claim() never returned. The claims are now answered
+after 2 s anyway.
+
+At startup an SSC driver's open runs a nested main loop, so clients that
+claim as soon as the name appears (wshell's proximity, auto-brightness) are
+handled before their device exists: the claim starts nothing, and startup
+did not start sensors that already had clients. The light sensor stayed off
+for the whole session; it worked only when claimed after startup.
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -487,6 +487,25 @@
+ 	return TRUE;
+ }
+ 
++static void maybe_notify_sensor_startup_finished (SensorData *data, DriverType type);
++
++typedef struct {
++	SensorData *data;
++	DriverType type;
++} StartupTimeout;
++
++/* A sensor that only reports changes (the Pro1X's ADSP light sensor in
++ * steady light) may send no first reading for a long time: answer the
++ * claims after a moment anyway, else Claim() never returns. */
++static gboolean
++startup_timeout_cb (gpointer user_data)
++{
++	StartupTimeout *t = user_data;
++
++	maybe_notify_sensor_startup_finished (t->data, t->type);
++	return G_SOURCE_REMOVE;
++}
++
+ static void
+ handle_generic_method_call (SensorData            *data,
+ 			    const gchar           *sender,
+@@ -534,6 +553,14 @@
+ 						 invocation);
+ 
+ 				driver_set_polling (sensor_device, TRUE);
++				{
++					StartupTimeout *t = g_new (StartupTimeout, 1);
++
++					t->data = data;
++					t->type = driver_type;
++					g_timeout_add_seconds_full (G_PRIORITY_DEFAULT, 2,
++								    startup_timeout_cb, t, g_free);
++				}
+ 			} else if (data->sensor_startup_dbus_invocations_delayed[driver_type]->len > 0 ||
+ 				   data->sensor_startup_dbus_event_delayed[driver_type]) {
+ 				/* Client added while the sensor is still starting up, add it to
+@@ -779,6 +806,12 @@
+ 		}
+ 
+ 		DEVICE_FOR_TYPE(i) = sensor_device;
++
++		/* Claimed while the drivers were still opening (an SSC open runs a
++		 * nested main loop, so D-Bus calls come in meanwhile): the claim
++		 * found no device to start, so start it now. */
++		if (g_hash_table_size (data->clients[i]) > 0)
++			driver_set_polling (sensor_device, TRUE);
+ 	}
+ 
+ 	if (!any_sensors_left (data))

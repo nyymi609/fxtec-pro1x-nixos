@@ -36,9 +36,10 @@ Battery level                   Works   ADC-based estimate, not a real fuel gaug
 Charging                        Works   input current limit + watchdog handled by a small driver
 Suspend                         Works   s2idle down to RPM vmin, modem wakes it (see Credits)
 Sensors (accel, gyro, mag, ALS, proximity)
-                                Partly  ADSP via hexagonrpcd, start by hand, see below
+                                Works   ADSP via hexagonrpcd and iio-sensor-proxy, see below
 Full-disk encryption            Works   LUKS2 + unl0kr on-screen unlock keyboard
-SD card, NFC, video codecs      Untested
+NFC                             Works   NXP NCI 2.0, neard
+SD card, video codecs           Untested
 ```
 
 ## Layout
@@ -345,6 +346,29 @@ own Android install; regenerate with `sudo bash tools/sensors-collect.sh` and po
 `pro1x.sensors.hexagonfs` at your copy). Check everything with
 `sudo bash tools/sensors-check.sh`, and flip `accelMountMatrix` if the screen rotates the wrong way.
 
+### NFC
+
+Works: reads the UID, type and protocol of bank, transit and MIFARE cards and NTAG tags,
+held to the back of the phone. `pro1x.nfc.enable = true;` runs neard with the adapter
+powered (no constant polling, which keeps the radio busy and costs battery) and lets the
+users group use it on D-Bus (neard's own policy allows root and at_console sessions only,
+which a uwsm session is not). NixOS's neard module neither starts the service nor gives
+it a D-Bus activation file, so it is started at boot.
+
+`nfctool -l` lists `nfc0`, `nfctool -d nfc0 -1 -p` polls once for a tag. Through neard,
+`busctl --system call org.neard /org/neard/nfc0 org.neard.Adapter StartPollLoop s
+Initiator` starts a poll. neard reports only tags with NDEF data and gives no UID; the
+kernel's NFC netlink events (`TARGETS_FOUND`, then `GET_TARGET`) carry the UID, ATQA, SAK
+and ATS of any card.
+
+The controller (NXP NCI 2.0, PN557, I2C1 at 0x28) loses its board settings at every power
+cycle; `pro1x-nfc-init` sends the stock HAL's start-up list (antenna supply TVDD config 2,
+clock, RF tuning; moWerk's capture) after each power-up, without which it senses a
+reader's field but sends none and reads no card. It also loses them after a card is read:
+later polls find nothing. Power the adapter off and on before each scan (neard's
+`Powered` property, after `StopPollLoop` if a poll is still running) and every scan reads.
+A poll still running answers a new `StartPollLoop` with "Device or resource busy".
+
 ### Kernel
 
 - Patches: `device/kernel/patches/pro1x-*.patch`, applied in the order listed in
@@ -402,3 +426,20 @@ the patches here. Its `kernel/HANDOVER.md` explains each one. Some of them came 
 [Lenovo TB-J606L port](https://github.com/haltia-de/device-lenovo-tb-j606l).
 The modem wake (`pro1x-qrtr-modem-wake`, in `pro1x-sleep.patch`) comes from the
 [Guix port](https://github.com/mlaparie/fxtec-pro1x-guix).
+
+Also from the Guix port (2026-12-02), kernel patches in `device/kernel/patches/`, applied
+as listed in `packages/kernel/default.nix`:
+
+- `pro1x-nfc`, `pro1x-nfc-init`: the NFC controller's device-tree node, and its stock
+  start-up settings at every power-up (see NFC). Its neard settings and D-Bus policy are in
+  `modules/nfc.nix`. Not taken: the badge replay and card emulation patches (nfc-replay,
+  nfc-data, nfc-robust), experimental there.
+- `pro1x-kbd-backlight-on`: the keyboard backlight on at boot, for the passphrase prompt.
+- `pro1x-imx582-4x3`: the IMX582's whole array 4x4 binned (1984x1488), a fast 4:3
+  viewfinder that shows all of a 12 MP photo.
+- `pro1x-camera-eeprom`: the rear module's calibration EEPROM, for lens shading.
+- `pro1x-dw9800-ramp`: the lens driver ramps large focus moves (no clack).
+- `pro1x-bt-le-conn-nodup`: Bluetooth LE connections the WCN3990's duplicates filter hid
+  from (a phone key, for one).
+- `pro1x-ath-country-ie-no-ir`: a 5 GHz hotspot beside a 5 GHz Wi-Fi network (the access
+  point's country lifts no-IR).

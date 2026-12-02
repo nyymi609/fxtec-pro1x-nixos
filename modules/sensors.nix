@@ -2,6 +2,11 @@
 
 let
   cfg = config.pro1x.sensors;
+  # Claims answered without a first reading after 2 s: the light sensor
+  # reports only changes, and in steady light Claim() never returned
+  iio-sensor-proxy = pkgs.iio-sensor-proxy.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ../packages/iio-sensor-proxy/claim-timeout.patch ];
+  });
   stateDir = "/var/lib/hexagonrpcd";
 in
 {
@@ -47,12 +52,16 @@ in
 
     properties = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
-      default = { hw_platform = "QRD"; };
+      default = { hw_platform = "IDP"; };
       description = ''
         Platform properties the ADSP asks for by name (the ones Android keeps in sysfs
         or system properties). hw_platform selects which sensor configuration files
-        apply ("QRD" picks the bengal_qrd_* ones, which list this phone's chips). Names
-        not set here are looked up in /sys/devices/soc0.
+        apply. Android on the Pro1X reports IDP: its generated registry has the
+        bengal_* (IDP/IOT) values, e.g. tmd2725 fac_cal 1875 and the TXC PA22A
+        light/proximity platform part, which only bengal_txc_0.json carries. QRD
+        picked the bengal_qrd_* files instead and left the light sensor without its
+        platform configuration (it never reported). Names not set here are looked
+        up in /sys/devices/soc0.
       '';
     };
 
@@ -90,10 +99,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ pkgs.iio-sensor-proxy ];
-    services.dbus.packages = [ pkgs.iio-sensor-proxy ];
-    services.udev.packages = [ pkgs.iio-sensor-proxy ];
-    systemd.packages = [ pkgs.iio-sensor-proxy ];
+    environment.systemPackages = [ iio-sensor-proxy ];
+    services.dbus.packages = [ iio-sensor-proxy ];
+    services.udev.packages = [ iio-sensor-proxy ];
+    systemd.packages = [ iio-sensor-proxy ];
 
     services.udev.extraRules = ''
       SUBSYSTEM=="misc", KERNEL=="fastrpc-*", ENV{ACCEL_MOUNT_MATRIX}+="${cfg.accelMountMatrix}"
@@ -137,21 +146,30 @@ in
           if [ -d ${cfg.hexagonfs}/dsp ]; then cp -r ${cfg.hexagonfs}/dsp "$d/dsp"; fi
 
           # The sensor framework keeps its registry (parsed config, calibration) in
-          # sensors/persist/registry/{registry/,sns_reg_version,...} and rewrites it, so
-          # it has to be a real, writable tree. Seed it from the packaged registry
-          # whenever the packaged data changed (or on first run); keep it otherwise.
+          # /persist/sensors/registry/{registry/,sns_reg_version} and rewrites it, so it
+          # has to be a real, writable tree: hexagonrpcd backs that directory with
+          # $d/sensors/persist (once $d/sensors/persist/registry exists). Seeded as the
+          # stock firmware's persist image has it (V2.1.5): an empty registry and
+          # sns_reg_version "version=0", so the ADSP builds the registry from
+          # sensors/config on its first boot and keeps it, as stock Android does.
+          # (The packaged sensors/registry is what Droidian left on this unit's persist;
+          # Android needs persist reflashed after Droidian, and so did this.) Seeded
+          # again when the packaged data changes; kept otherwise.
           rm -rf "$d/sensors/registry"   # old layout, read-only copy
-          reg="$d/sensors/persist/registry"
-          if [ "$(cat "$d/.seeded-from" 2>/dev/null)" != "${cfg.hexagonfs}" ] || [ ! -d "$reg/registry" ]; then
-            rm -rf "$d/sensors/persist"
+          p="$d/sensors/persist"
+          reg="$p/registry"
+          seed="${cfg.hexagonfs} stock-empty ${cfg.properties.hw_platform or ""}"
+          if [ "$(cat "$d/.seeded-from" 2>/dev/null)" != "$seed" ] || [ ! -d "$reg" ]; then
+            rm -rf "$p"
             mkdir -p "$reg"
-            cp -r ${cfg.hexagonfs}/sensors/registry/. "$reg/registry/"
-            echo "${cfg.hexagonfs}" > "$d/.seeded-from"
+            : > "$reg/sensors_registry"
+            printf 'version=0\n\n' > "$p/sns_reg_version"
+            echo "$seed" > "$d/.seeded-from"
           fi
           chmod -R u+rwX "$d"
           rm -rf "$d/properties"; mkdir -p "$d/properties"
 ${lib.concatStringsSep "\n" (lib.mapAttrsToList (k: v: "          printf '%s\\n' ${lib.escapeShellArg v} > ${lib.escapeShellArg "${stateDir}/properties/${k}"}") cfg.properties)}
-          echo "registry: $(find "$reg/registry" -type f | wc -l) files, $(find "$reg/registry" -type f -empty | wc -l) empty"
+          echo "registry: $(find "$reg" -type f | wc -l) files, $(find "$reg" -type f -empty | wc -l) empty"
           ln -sfn /sys/devices/soc0 "$d/socinfo"
 ${lib.optionalString cfg.disableRecovery ''
           # Do not let a crashing ADSP restart in a loop (see the disableRecovery option).

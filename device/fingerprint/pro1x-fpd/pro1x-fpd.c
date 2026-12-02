@@ -369,7 +369,12 @@ static void fill_config(uint8_t *c)
 		memcpy(c + f[i].off, &f[i].v, 4);
 }
 
-/* Hold the sensor's power line high for the daemon's lifetime. */
+/*
+ * Hold the sensor's power line high for the daemon's lifetime, after it was
+ * low a moment: a power cycle, as a reboot gives.  A sensor left reading
+ * "touched" (and matching nothing) came back only with a reboot; a restart
+ * of the daemon kept the line high and the sensor in that state.
+ */
 static int power_on(void)
 {
 	for (int i = 0; i < 16; i++) {
@@ -393,11 +398,23 @@ static int power_on(void)
 		lr.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
 		lr.config.num_attrs = 1;
 		lr.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
-		lr.config.attrs[0].attr.values = 1;
+		lr.config.attrs[0].attr.values = 0;
 		lr.config.attrs[0].mask = 1;
 		ret = ioctl(fd, GPIO_V2_GET_LINE_IOCTL, &lr);
 		close(fd);
-		return ret ? -1 : lr.fd;        /* kept open: the line stays high */
+		if (ret)
+			return -1;
+		{
+			struct gpio_v2_line_values v = { .bits = 1, .mask = 1 };
+
+			usleep(100 * 1000);
+			if (ioctl(lr.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, &v)) {
+				close(lr.fd);
+				return -1;
+			}
+			usleep(50 * 1000);      /* up before CHIP_ID reads it */
+		}
+		return lr.fd;   /* kept open: the line stays high */
 	}
 	errno = ENODEV;
 	return -1;
