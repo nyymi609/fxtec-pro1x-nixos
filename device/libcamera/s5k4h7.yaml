@@ -1,15 +1,70 @@
-# libcamera 0.7 software ISP tuning for the Pro1X s5k4h7.
-# Only BlackLevel and Ccm read tuning data; Awb, Adjust and Agc use fixed constants.
+# SPDX-License-Identifier: CC0-1.0
+#
+# Software ISP tuning for the F(x)tec Pro1X front camera: Samsung S5K4H7,
+# fixed focus, no module EEPROM.
+%YAML 1.1
+---
 version: 1
 algorithms:
   - BlackLevel:
-      # 16-bit value, libcamera uses it >> 8. 4096 = 16/255, matching the sensor helper.
+      # 64 at 10 bits
       blackLevel: 4096
   - Awb:
-  # Needs a calibrated matrix to be useful; add per colour temperature (K) rows:
-  # - Ccm:
-  #     ccms:
-  #       - ct: 6500
-  #         ccm: [ 1, 0, 0,  0, 1, 0,  0, 0, 1 ]
+      # No measured curve for this sensor yet: the generic one, with a wider
+      # band around it for the grey search.
+      greyThreshold: 0.15
+      transverseNeg: 0.05
+      transversePos: 0.05
+  # Qualcomm's colour correction (cc13) for this module, from the stock vendor
+  # partition (com.qti.tuned.lce_s5k4h7.bin), the set for normal light; each
+  # matrix the middle of its range. From the fxtec-pro1x-guix port.
+  - Ccm:
+      ccms:
+        - ct: 2250
+          ccm: [  2.2213, -1.3996,  0.1783,
+                 -0.2768,  1.2267,  0.0501,
+                 -0.3441, -1.2564,  2.6005 ]
+        - ct: 2900
+          ccm: [  2.0727, -1.1832,  0.1105,
+                 -0.2448,  1.2624, -0.0177,
+                 -0.1875, -1.3036,  2.4911 ]
+        - ct: 3800
+          ccm: [  1.8188, -1.0543,  0.2355,
+                 -0.2016,  1.2937, -0.0921,
+                 -0.0509, -1.0370,  2.0880 ]
+        - ct: 4900
+          ccm: [  1.9025, -0.9051,  0.0026,
+                 -0.0910,  1.2257, -0.1346,
+                  0.0697, -1.1880,  2.1184 ]
+        - ct: 6200
+          ccm: [  1.7890, -0.8036,  0.0146,
+                 -0.0836,  1.2598, -0.1762,
+                  0.0671, -0.8422,  1.7750 ]
+        - ct: 7500
+          ccm: [  1.9004, -0.9138,  0.0134,
+                 -0.1035,  1.3111, -0.2076,
+                  0.0338, -0.9037,  1.8699 ]
+      lowLightSaturation: [ 1.0, 1.0, 8.0, 1.0, 16.0, 0.85, 64.0, 0.6 ]
   - Adjust:
   - Agc:
+      relativeLuminanceTarget: 0.16
+      AeConstraintMode:
+        ConstraintNormal:
+          lower: { qLo: 0.98, qHi: 1.0, yTarget: 0.5 }
+        ConstraintHighlight:
+          lower: { qLo: 0.98, qHi: 1.0, yTarget: 0.5 }
+          upper: { qLo: 0.98, qHi: 1.0, yTarget: 0.8 }
+      AeExposureMode:
+        ExposureNormal:
+          exposureTime: [ 10000, 20000, 30000, 40000, 66666 ]
+          gain: [ 1.0, 2.0, 4.0, 6.0, 8.0 ]
+        ExposureShort:
+          exposureTime: [ 5000, 10000, 20000, 30000 ]
+          gain: [ 1.0, 2.0, 6.0, 10.0 ]
+        ExposureLong:
+          exposureTime: [ 20000, 40000, 66666, 100000 ]
+          gain: [ 1.0, 2.0, 4.0, 8.0 ]
+      frameDurationLimits: [ 33333, 66666 ]
+      flickerPeriod: 10000
+      maxDigitalGain: 4.0
+...

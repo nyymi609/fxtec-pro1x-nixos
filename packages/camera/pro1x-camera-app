@@ -1,0 +1,3208 @@
+#!/usr/bin/env python3
+# pro1x-camera-app — a camera for the F(x)tec Pro¹x on libcamera
+#
+# Ported from fxtec-pro1x-guix (device/camera, AGPL-3.0) to the NixOS port:
+# no dependence on the desktop (dwl, Sway and Phosh alike: the panel's turn
+# from wlr-randr, the last photo or video in mpv), the Pro1X IPA's controls
+# (lens positions in calibrated dioptres, AfWindows in pixel array
+# coordinates, white balance by colour temperature), the module EEPROM
+# through its nvmem node, the values in use always shown with one slider
+# for each, RAW (DNG) photos, the front camera's frames unmirrored.
+#
+# Photos: the viewfinder is scaled from the photo's own sensor mode (the
+# rear's 12 MP, the front's whole array), beside a raw stream of the same
+# frames; the shutter keeps the newest raw frame and pro1x-develop turns it
+# into a JPEG in ~/Pictures/Camera, the viewfinder running on (RAW).  The
+# rear 48 MP, or a failed raw stream, switch libcamerasrc to the photo's
+# mode for one frame and back (moWerk's "small viewfinder, photo at full
+# resolution", jolla-camera on SailfishOS).  Tap: focus and exposure there
+# (af-windows, mapped to pixel array coordinates as moWerk's camerabin
+# patch does; spot metering).  Manual focus with a slider.  Shape and
+# resolution of what is saved, for photos (16:9, 4:3, 1:1; the sensor's
+# own pixels, binned, or half) and for videos (16:9, 4:3; 1080p, 720p),
+# kept per camera and mode; the viewfinder shows the same part of the
+# scene.  White balance automatic or locked.
+# ISO (manual analogue gain, or auto), exposure compensation, the white
+# LED as flash (off, on, auto, torch), a 3 or 10 s timer, digital zoom (a
+# pinch, or 1x, 2x, 4x), front and rear cameras.  Video mode: H.264 on the
+# phone's encoder with the microphone, in ~/Videos/Camera.
+# The frames turn with the panel.  SIGUSR1 presses the shutter (the camera
+# button, pro1x-camera).
+#
+# Why not Snapshot: it reads PipeWire's 1080p stream, sets no focus, ISO
+# or exposure, and takes no stills (author, 2026-11-01).  Why not moWerk's
+# Qt patches: they target SailfishOS's Qt 5.6 fork (9 of 14 do not apply
+# to Qt 5.15).  The controls come from libcamera with moWerk's patches
+# (libcamera-pro1x).
+#
+# State: photos, focus, ISO and flash used on the phone since 2026-11-02.
+# Flash modes, timer, zoom presets, video and the button rows: used by the
+# author on 2026-11-16.  Then rewritten, not yet run in the app: pinch (raw
+# touches), recording into the running viewfinder (its pipeline tested
+# headless, two recordings closed cleanly), focus held in auto mode, manual
+# focus, spot exposure, photo shapes; the 4:3 viewfinder mode and the white
+# balance lock (2026-11-16, need the new kernel and libcamera).  Photos from
+# the raw stream (2026-11-17): rear 12 MP tested in the app (frame 0.02 s
+# after the shutter, saved at 1.3 s), front only headless and in the dark;
+# Night and flash with it not yet run.
+
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+
+import gi
+gi.require_version("Gst", "1.0")
+gi.require_version("GstVideo", "1.0")
+gi.require_version("GstApp", "1.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, Gio, GLib, Gst, GstApp, GstVideo, Gtk, Gdk  # noqa: E402,F401
+
+# Shapes, width / height.  A photo shows what its viewfinder showed
+# (author, 2026-11-16).
+RATIOS = {"16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0}
+PHOTO_SHAPES = ["4:3", "16:9", "1:1"]
+VIDEO_SHAPES = ["16:9", "4:3"]
+# The photo viewfinder, per shape, scaled down by the software ISP: smaller
+# frames cost less to process and show (author: the preview lagged).  16:9
+# comes from the IMX582's fast 1984x1080 mode (pro1x-imx582-1080p), 4:3
+# and 1:1 from its 1984x1488 mode of the whole array (kernel patch
+# pro1x-imx582-4x3).  libcamera picks the smallest mode that gives the
+# stream's size, whatever its shape: 960x720 and 1440x1080 came from the
+# 1080p mode, cut to 4:3 (seen on the phone), so 4:3 and 1:1 ask for more
+# than its 1080 rows.  The front S5K4H7 has one mode, its whole array.  The video
+# viewfinder streams the video's own size.
+VIEWS = {"16:9": (1280, 720), "4:3": (1472, 1104), "1:1": (1104, 1104)}
+# Photo resolutions, frames taken in another sensor mode than the
+# viewfinder's:
+#   full    the sensor's own pixels: the IMX582's 8000x6000 mode with its
+#           remosaic (kernel patch pro1x-imx582-48mp, offered when the camera
+#           has frames that wide; about 9 fps), the S5K4H7's whole array;
+#   binned  the IMX582's 12 MP mode, 2x2 pixels combined (less noise);
+#   half    binned (front: full) at half the width and height.
+# Each is cut to the shape.  The software ISP keeps a border of one Bayer
+# pattern left and right (moWerk's 1080p patch notes): 4000x3000 did not
+# negotiate (seen on the phone), so these are 4:3, aligned, inside.
+STILL = (3968, 2976)
+# The GPU takes rows of a multiple of 64 bytes: at 7992 wide every frame
+# failed (eglCreateImageKHR; seen on the phone, 2026-11-16).  At 7984,
+# rows of 31936 bytes, the GPU's were padded to 256 and libcamerasrc copied
+# each 190 MB frame on the CPU: 2.3 s a frame.  7936 (rows of 31 x 1024
+# bytes) needs no copy: the first frame 4.6 s after the switch instead of
+# 8, then one every 0.6 s (2026-11-17).
+STILL_48 = (7936, 5952)
+# The front S5K4H7 gives at most 3264x2448: at the rear's size no frame
+# came ("No frame from the camera", no photo; author, 2026-11-02).
+STILL_FRONT = (3200, 2400)
+# Photos without a mode switch (2026-11-17): beside the viewfinder, a raw
+# stream of the photo's own sensor mode (the rear's 12 MP, the front's
+# whole array), the viewfinder scaled from the same frames; the shutter
+# keeps the newest raw frame, the one on screen, and pro1x-develop makes it
+# the photo with the software ISP's steps and the frame's own white balance
+# gains and colour matrix, while the viewfinder runs on.  The frame comes
+# in 0.07 s instead of the 0.9 s of a switch to the photo's mode (3.4 s
+# before 2026-11-17).  Not for the rear 48 MP (another mode) nor videos.
+RAW = {0: (4000, 3000), 1: (3264, 2448)}
+# The sensors' black level in the tuning files (4096 of 65536).
+BLACK_LEVEL = 4096 / 65536
+DEVELOP = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                       "pro1x-develop")
+# The raw frame as a DNG (FORMATS raw and raw+jpg).
+DNG = os.path.join(os.path.dirname(os.path.realpath(__file__)), "pro1x-dng")
+# Turns counterclockwise, as pro1x-develop takes them, to TIFF orientations.
+TIFF_ORIENTATION = {0: 1, 90: 8, 180: 3, 270: 6}
+# The same turns followed by a mirror left to right.
+TIFF_MIRRORED = {0: 2, 90: 5, 180: 4, 270: 7}
+# The rear module's EEPROM (linux-pro1x's camera-eeprom patch): its lens
+# shading table corrects the photos' vignetting, about two stops in the
+# corners.  The front module has none.
+SHADING = "/sys/bus/nvmem/devices/2-00502/nvmem"
+# The rear 16:9 viewfinder's part of a photo's frame: the fast 1080p mode
+# reads the full width but only 2160 of the 12 MP mode's 3000 rows
+# (moWerk's 1080p patch: 4x4 binned, cropped), and 1280x720 takes its
+# centred 1920x1080: 3840 of the 3968 columns.  The other shapes and the
+# front show a centred part of the whole frame.
+VIEW_REGION_WIDTH = 3840 / 3968
+# Video resolutions, in rows.
+VIDEO_SIZES = {"1080p": 1080, "720p": 720}
+# Output settings per camera and mode, kept across restarts (author,
+# 2026-11-16).
+SETTINGS = os.path.join(os.environ.get("XDG_STATE_HOME") or
+                        os.path.expanduser("~/.local/state"),
+                        "pro1x", "camera.json")
+DEFAULTS = {"photo": {"shape": "4:3", "size": "binned"},
+            "video": {"shape": "16:9", "size": "1080p"}}
+
+# The viewfinder's turn (videoflip method) for each display transform,
+# rear and front: by the display's orientation, not the window's shape (a
+# tile wider than tall counted as landscape and turned the view upside
+# down).  Seen on the phone by the author, 2026-11-02: the rear right with
+# none in the keyboard landscape (90) and upside down with counterclockwise
+# in portrait, so clockwise there; the front upside down in both with
+# vertical-flip and clockwise, so horizontal-flip (a mirror, as a selfie
+# view) and counterclockwise.  180 and 270 are those turned half way.
+# The front's landscapes were mirrors while its portrait was a plain turn,
+# and then turned the rear's way, upside down both times (author,
+# 2026-11-17): its frames are mirrored, so a turn of the display turns
+# them the other way round: from counterclockwise in portrait, none at 90
+# and a half turn at 270.
+# The front's frames are mirrored by the sensor: each of its turns is
+# followed by a flip left to right on screen, so the view (and the photo,
+# MIRRORED) shows the scene as it is, not a mirror image (this port).
+VIEW_TURN = {
+    "normal": ("clockwise", "upper-right-diagonal"),
+    "90": ("none", "horizontal-flip"),
+    "180": ("counterclockwise", "upper-left-diagonal"),
+    "270": ("rotate-180", "vertical-flip"),
+}
+# The methods that mirror, and the turn (counterclockwise) before the mirror.
+MIRRORED = {"upper-right-diagonal": 90, "horizontal-flip": 0,
+            "upper-left-diagonal": 270, "vertical-flip": 180}
+# A tap at (x, y) in the view, back to the frame's (u, v), per method.
+TAP_BACK = {
+    "counterclockwise": lambda x, y: (1 - y, x),
+    "clockwise": lambda x, y: (y, 1 - x),
+    "none": lambda x, y: (x, y),
+    "rotate-180": lambda x, y: (1 - x, 1 - y),
+    "horizontal-flip": lambda x, y: (1 - x, y),
+    "upper-left-diagonal": lambda x, y: (y, x),
+    "upper-right-diagonal": lambda x, y: (1 - y, 1 - x),
+    "vertical-flip": lambda x, y: (x, 1 - y),
+}
+# Frames at the photo's size before the one kept: exposure, colour and focus
+# are carried over from the viewfinder (libcamera patch 0017, while the
+# camera stays open: resize), so none (author: saving was slow).  A full
+# stop made libcamera start over, and the first frames had no white
+# balance yet: green photos (2026-11-16).
+SETTLE_FRAMES = 0
+ISOS = [0, 100, 200, 400, 800, 1600]          # 0: auto
+FLASH_LED = "/sys/class/leds/white:flash-0"
+# Off, a flash for each photo, a flash when the scene is dark, or the LED
+# on all along (photos and videos).
+FLASH_MODES = ["off", "on", "auto", "torch"]
+# Dark, for the automatic flash: the viewfinder near its longest exposure
+# (66 ms) with this gain or more.
+AUTO_FLASH_EXPOSURE = 50000                    # µs
+AUTO_FLASH_GAIN = 4.0
+TIMERS = [0, 3, 10]                            # seconds before the shot
+# Night: off; long, four times the viewfinder's exposure (at most 0.5 s);
+# stack, a burst of STACK_FRAMES at the viewfinder's exposure, aligned and
+# averaged by pro1x-develop (about 1.5 stops less noise, no long-exposure
+# blur; 0.7 s more to develop on the phone); bulb and smooth, from one
+# press of the shutter to the next (at most BULB_SECONDS), every frame
+# added (bulb: more light, highlights may burn) or averaged (smooth: the
+# same exposure, moving things blurred), unaligned: on a support.
+NIGHT_MODES = ["off", "additive", "stack", "bulb-add", "bulb-stack"]
+NIGHT_LABELS = {"off": "OFF", "additive": "ADDITIVE", "stack": "STACK (AVG)",
+                "bulb-add": "BULB ADDITIVE", "bulb-stack": "BULB STACK"}
+# additive: frames added for this many seconds; stack: this many frames
+# averaged (author, 2026-11-17).
+ADDITIVE_SECONDS = [1, 2, 4, 8]
+# Up to 64 (pro1x-develop's most), 32 for the main camera at full size
+# (stack_max): the burst stays in XDG_RUNTIME_DIR, a 1 GB tmpfs (author,
+# 2026-11-20).
+STACK_COUNTS = [4, 8, 16, 32, 64]
+# Night stack's exposure for each frame, µs (0: the viewfinder's own).
+STACK_SHUTTERS = [0, 16667, 33333, 66667, 125000, 250000, 500000]
+BULB_SECONDS = 60
+# The bulb's frame so far over the viewfinder, every this many frames.
+PREVIEW_EVERY = 15
+VIDEO_RATES = [15, 24, 30, 60]
+# Contrast (a factor on the curve, shown in the viewfinder too) and clarity
+# (local contrast, photos only: too costly per frame), applied to photos by
+# pro1x-develop: they lacked some of both (author, 2026-11-17).
+CONTRASTS = [("NORMAL", 1.0), ("MORE", 1.25), ("MOST", 1.5)]
+CLARITIES = [("OFF", 0.0), ("LOW", 0.3), ("HIGH", 0.6)]
+# The toggles kept from one run of the app to the next (author); EV, white
+# balance, manual focus and zoom start afresh, being about the scene.
+KEPT = ("flash", "timer", "iso", "night", "additive_seconds", "stack_count",
+        "stack_shutter", "contrast", "clarity", "vibrance", "grid_on",
+        "horizon_on", "pro", "shutter", "video_rate", "fmt", "wb")
+# What a photo is saved as: a JPEG, the raw frame as a DNG beside it, or
+# the DNG alone.
+FORMATS = ["jpg", "raw+jpg", "raw"]
+FORMAT_LABELS = {"jpg": "JPG", "raw+jpg": "RAW+JPG", "raw": "RAW"}
+# White balance: automatic, locked where it is, or a colour temperature
+# (on the IPA's calibrated curve, so the colours change steadily with it).
+WB_CHOICES = [("AUTO", "auto"), ("LOCK", "lock"), ("2500K", 2500), ("2800K", 2800),
+              ("3200K", 3200), ("4000K", 4000), ("4500K", 4500), ("5000K", 5000),
+              ("5500K", 5500), ("6500K", 6500), ("7500K", 7500), ("9000K", 9000)]
+# Vibrance: the dull colours saturated more than the vivid ones.
+VIBRANCES = [("OFF", 0.0), ("LOW", 0.4), ("HIGH", 0.8)]
+# Pro mode's exposure times, µs (0: automatic); Night stack takes the
+# chosen one for each of its frames.
+SHUTTERS = [0, 500, 1000, 2000, 4000, 8000, 16667, 33333, 66667, 125000,
+            250000, 500000]
+# The shutter blink, in drawn frames (about 0.15 s): counted from the first
+# one drawn, so a busy moment after the shot cannot skip it (the front
+# camera, the end of a countdown; author, 2026-11-17).
+BLINK_FRAMES = 9
+# Digital zoom: a centred crop of the frames, the same in the viewfinder,
+# the photo and the video.  4x leaves a 992x744 photo.
+ZOOMS = [1.0, 2.0, 4.0]
+MAX_ZOOM = 4.0
+# Videos: the viewfinder's frames, in their shape and size, H.264 on
+# the phone's encoder (Venus), with the microphone in Opus, in Matroska (a
+# file cut short still plays).  Recorded from a branch added to the
+# running viewfinder: no pause, and focus and exposure stay as they are.
+# At most 30 frames a second, as many as the camera gives (15 in the dark,
+# with its 66 ms exposures): with videorate filling up to 30, the encoder
+# fell behind, its queue dropped the camera's frames, and a video kept
+# about 7 distinct ones a second (author, 2026-11-16).
+VIDEO_RATE = 30                 # the default, VIDEO_RATES the choices
+# The encoder ignores video_bitrate (8 Mbit/s asked, 51 measured, in
+# variable and constant mode); a quantizer floor bounds it instead (24:
+# 1.6 Mbit/s for a dark scene, 2026-11-16).
+VIDEO_MIN_QP = 24
+# Manual focus: libcamera's lens position in dioptres (patch 0020: about
+# 100 dw9800 steps each); 0 is infinity, 10 is 10 cm.
+# The pro1x IPA's LensPosition: dioptres from the module's calibration (0 at
+# infinity, 10 at its 10 cm macro point, about 14 at the end of the coil).
+LENS_MAX = 12.0
+LENS_STEP = 0.1
+# The lens moves at most LENS_MAX_STEP dioptres (100 voice coil steps each)
+# every LENS_TICK_MS while the slider moves: the whole range in about 1.5 s.
+LENS_MAX_STEP = 0.25
+LENS_TICK_MS = 40
+
+
+def camera_standby():
+    """camera standby? in config.scm (/etc/pro1x/camera.conf)."""
+    try:
+        with open("/etc/pro1x/camera.conf") as f:
+            return any(line.strip() == "CAMERA_STANDBY=yes" for line in f)
+    except OSError:
+        return False
+
+
+def ssccli():
+    """libssc's ssccli, by the path the camera service writes
+    (/etc/pro1x/camera.conf), else from PATH."""
+    try:
+        with open("/etc/pro1x/camera.conf") as f:
+            for line in f:
+                if line.startswith("SSCCLI="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "ssccli"
+
+
+def jpeg_quality():
+    """config.scm's jpeg-quality (/etc/pro1x/camera.conf), else 98."""
+    try:
+        with open("/etc/pro1x/camera.conf") as f:
+            for line in f:
+                if line.startswith("JPEG_QUALITY="):
+                    return max(1, min(100, int(line.split("=", 1)[1])))
+    except (OSError, ValueError):
+        pass
+    return 98
+
+
+PHOTOS = os.path.join(os.path.expanduser("~"), "Pictures", "Camera")
+VIDEOS = os.path.join(os.path.expanduser("~"), "Videos", "Camera")
+
+# Small buttons in two rows above the shutter: in one row of large ones
+# they overflowed the portrait width (author, 2026-11-14).
+CSS = b"""
+window { background: black; }
+button { background: rgba(0,0,0,0.45); color: #ebdbb2; border: none;
+         border-radius: 18px; font-size: 15px; min-width: 0;
+         min-height: 36px; padding: 2px 10px; box-shadow: none; }
+button.shutter { background: #ebdbb2; border-radius: 36px;
+                 min-width: 72px; min-height: 72px; padding: 0; }
+button.shutter.video { background: #cc241d; }
+button.shutter.recording { background: #cc241d; border-radius: 12px; }
+button.shutter:disabled { background: #665c54; }
+button.on, button.on label { background: #d79921; color: #000000; }
+/* No theme shadow or outline on the text: black on yellow read as black
+   with a white contour (author, 2026-11-20). */
+button, button label { text-shadow: none; -gtk-icon-shadow: none; outline: none; }
+label.status { color: #ebdbb2; background: rgba(0,0,0,0.45);
+               padding: 4px 10px; border-radius: 8px; font-size: 16px; }
+grid.panel { background: rgba(0,0,0,0.7); border-radius: 18px; padding: 16px; }
+button.mark { background: rgba(128,128,128,0.35); color: #ffffff; border-radius: 0;
+              font-family: monospace; font-size: 12px; min-height: 24px;
+              padding: 1px 6px; }
+button.mark.on, button.mark.on label { background: #d79921; color: #000000; }
+label.head.linked { border-bottom: 2px solid #d79921; padding-bottom: 2px; }
+label.head.plain { border-bottom: 2px solid transparent; padding-bottom: 2px; }
+scrolledwindow.settings { background: rgba(0,0,0,0.55); }
+label.head { color: #ffffff; font-family: monospace; font-size: 12px;
+             font-weight: bold; }
+popover.panel { background: rgba(0,0,0,0.7); border: none; }
+grid.panel button { min-height: 44px; }
+scale { color: #ebdbb2; font-size: 15px; }
+scale slider { min-width: 28px; min-height: 28px; background: #ebdbb2;
+               border-radius: 14px; }
+scale trough { min-width: 6px; background: rgba(235,219,178,0.4); }
+/* The slider panel above the shutter (dial): one setting at a time. */
+box.dial { background: rgba(0,0,0,0.55); border-radius: 22px; padding: 10px 18px; }
+box.dial label.title { color: #d79921; font-family: monospace; font-size: 13px;
+                       font-weight: bold; }
+box.dial label.value { color: #ffffff; font-family: monospace; font-size: 18px;
+                       font-weight: bold; }
+box.dial scale trough { min-height: 8px; border-radius: 4px;
+                        background: rgba(235,219,178,0.25); }
+box.dial scale highlight { min-height: 8px; border-radius: 4px; background: #d79921; }
+box.dial scale slider { min-width: 34px; min-height: 34px; border-radius: 17px;
+                        background: #ebdbb2; border: 3px solid #d79921;
+                        margin: -14px 0; }
+box.dial scale marks indicator { min-height: 6px; min-width: 2px;
+                                 background: rgba(235,219,178,0.5); }
+box.dial button.mark { min-height: 30px; padding: 2px 10px; border-radius: 15px; }
+/* The rows above the shutter: pills, a little more compact than the rest. */
+button.bar { background: rgba(0,0,0,0.45); color: #ebdbb2; border-radius: 17px;
+             font-family: sans-serif; font-size: 14px; min-height: 34px;
+             padding: 2px 9px; }
+button.bar.on, button.bar.on label { background: #d79921; color: #000000; }
+"""
+
+
+def level_mark(levels, value):
+    """+ or ++ for the second or third of LEVELS ((name, value), ...)."""
+    i = min(range(len(levels)), key=lambda i: abs(levels[i][1] - value))
+    return "+" * i
+
+
+def shutter_text(us):
+    """An exposure time as a photographer writes it: 1/250, 1/2, AUTO."""
+    if not us:
+        return "AUTO"
+    return "1/%d" % round(1e6 / us) if us < 1e6 else "%g S" % (us / 1e6)
+
+
+def ev_text(stops):
+    """An EV compensation in thirds of a stop: 0, +1/3, -1 2/3..."""
+    thirds = round(stops * 3)
+    if not thirds:
+        return "0"
+    whole, part = divmod(abs(thirds), 3)
+    text = ("%d" % whole if whole else "") + (" %d/3" % part if part else "")
+    return ("+" if thirds > 0 else "−") + text.strip()
+
+
+def lens_text(dioptres):
+    """A lens position (dioptres) as the distance in focus."""
+    return "∞" if dioptres < 0.05 else "%.2f m" % (1 / dioptres)
+
+
+def cameras():
+    """[(display name, GstDevice)] from libcamera's own device provider
+    (not PipeWire's, which lists them too), rear (IMX582) first."""
+    factory = Gst.DeviceProviderFactory.find("libcameraprovider")
+    provider = factory.get() if factory else None
+    found = [(d.get_display_name(), d)
+             for d in (provider.get_devices() if provider else [])]
+
+    def rear_first(item):
+        name, dev = item
+        props = dev.get_properties()
+        if props:
+            print("camera %s: %s" % (name, props.to_string()), flush=True)
+            ok, location = props.get_int("api.libcamera.Location")
+            if ok:
+                return 0 if location == 1 else 1     # 1: back
+        # The IMX582 (rear) is at address 0x10, the S5K4H7 at 0x2d.
+        return 0 if name.endswith("@10") else 1
+    found.sort(key=rear_first)
+    return found
+
+
+def display_transform():
+    """The panel's transform (wlr-randr, dwl): normal, 90, 180 or 270."""
+    try:
+        out = subprocess.run(["wlr-randr", "--json"],
+                             capture_output=True, text=True, timeout=2).stdout
+        for o in json.loads(out):
+            if o.get("name") == "DSI-1":
+                t = str(o.get("transform", "normal"))
+                return t if t in VIEW_TURN else "normal"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return "normal"
+
+
+def max_width(dev):
+    """The widest frame the camera offers: its caps' widths, single or a
+    range, read from their text (without gst-python, GstIntRange cannot be
+    read as a value)."""
+    caps = dev.get_caps()
+    text = caps.to_string() if caps else ""
+    widths = [int(w) for w in re.findall(r"width=\(int\)(\d+)", text)]
+    widths += [int(hi) for hi in
+               re.findall(r"width=\(int\)\[ *\d+, *(\d+)", text)]
+    return max(widths, default=0)
+
+
+def active_area(dev):
+    """The pixel array active area (x, y, w, h), or None."""
+    props = dev.get_properties()
+    if not props:
+        return None
+    ok, value = False, None
+    try:
+        value = props.get_value("api.libcamera.PixelArrayActiveAreas")
+        ok = value is not None and len(value) >= 4
+    except TypeError:
+        ok = False
+    return tuple(int(v) for v in value[:4]) if ok else None
+
+
+class Camera(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=os.environ.get("PRO1X_CAMERA_APP_ID", "org.pro1x.Camera"))
+        self.cams = []
+        self.cam = 0
+        self.pipeline = None
+        self.iso = 0
+        self.ev = 0.0                   # EV compensation, stops
+        self.night = "off"
+        self.wb_locked = False          # white balance kept as it is
+        self.wb = "auto"                # WB_CHOICES' value
+        self.wb_lock_ct = 5000          # the temperature a lock keeps
+        self.manual = False             # manual focus, at self.lens
+        self.lens = 1.0                 # dioptres
+        self.fmt = "jpg"                # what photos are saved as (FORMATS)
+        self.lens_at = 1.0              # where the lens was last sent
+        self.lens_step = None           # the timer moving it there
+        self.settings = self.load_settings()
+        self.wide = False               # the rear camera has its 48 MP mode
+        self.flash = "off"
+        self.fired = False              # the LED is on for this photo
+        self.timer = 0
+        self.countdown = None           # (seconds left, source id)
+        self.zoom = 1.0
+        self.pinch_from = None          # (zoom, finger distance) at a pinch's start
+        self.pinched = 0.0              # when the last pinch ended
+        self.video = False              # video mode
+        self.recording = None           # (path, start time, timer id)
+        self.rec = None                 # the recording branch, its tee pad
+        self.rec_pad = None
+        self.rec_closed = threading.Event()
+        self.rec_timer = None
+        self.busy = False
+        self.shooting = False           # the view skips a photo's frames
+        self.raw_sink = None            # the raw stream's appsink (RAW)
+        self.no_raw = False             # the raw stream failed: switch modes
+        self.reserved = set()           # photo names being written
+        self.cropped = (0, 0)           # the frames' size after the crop
+        self.portrait = True
+        self.toggle = False
+        self.last_photo = None
+
+    # ── the window ─────────────────────────────────────────────────────
+    def claim_accelerometer(self):
+        """How the phone is held, for the photo's turn (author: a photo
+        taken in landscape was saved as portrait).  iio-sensor-proxy keeps
+        the accelerometer while the app runs; the claim ends with it."""
+        try:
+            self.accel = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, None,
+                "net.hadess.SensorProxy", "/net/hadess/SensorProxy",
+                "net.hadess.SensorProxy", None)
+            self.accel.call_sync("ClaimAccelerometer", None,
+                                 Gio.DBusCallFlags.NONE, 2000, None)
+        except GLib.Error as e:
+            print("accelerometer: %s" % e.message, flush=True)
+            self.accel = None
+
+    def held(self):
+        """normal, left-up, right-up, bottom-up or undefined."""
+        v = self.accel.get_cached_property("AccelerometerOrientation") \
+            if self.accel else None
+        return v.unpack() if v else "undefined"
+
+    def do_activate(self):
+        """Each launch: the first builds the window; with
+        PRO1X_CAMERA_STANDBY=1 (at login) it then stays hidden, the camera
+        closed.  A later launch reaches this process and shows it."""
+        if getattr(self, "win", None) is None:
+            self.build()
+            if os.environ.pop("PRO1X_CAMERA_STANDBY", "") == "1":
+                self.standing = True
+                self.hold()             # the process stays without a window
+                print("standby: ready", flush=True)
+                return
+        self.wake()
+
+    def wake(self):
+        """Shown, the camera open, the accelerometer and the tags' timer
+        running."""
+        if self.awake:
+            self.win.present()
+            return
+        self.awake = True
+        self.claim_accelerometer()
+        # Not fullscreen: a window like others, below the desktop's bars
+        # (they would cover the controls).
+        self.win.show_all()
+        self.show_pro()
+        self.b_last.set_visible(bool(self.last_photo))
+        # PRO1X_CAMERA_DIAL=name: that slider shown at the start (screenshots).
+        start_dial = os.environ.get("PRO1X_CAMERA_DIAL")
+        if start_dial in self.dials and start_dial != "focus":
+            self.dial_name = start_dial
+        elif start_dial == "pro":
+            self.set_pro(True)
+        self.update_dial()
+        self.settings_view.hide()
+        self.layout()
+        self.marks_timer = GLib.timeout_add(300, self.update_marks)
+        self.level_sensor(self.horizon_on)
+        if not self.cams:
+            self.cams = cameras()
+        if not self.cams:
+            self.say("No camera found")
+            return
+        self.start()
+
+    def on_active(self, win, _param):
+        if self.inactive_timer:
+            GLib.source_remove(self.inactive_timer)
+            self.inactive_timer = None
+        if win.is_active():
+            if self.awake and not self.pipeline and self.cams:
+                self.start()
+            return
+        self.inactive_timer = GLib.timeout_add_seconds(2, self.on_inactive)
+
+    def on_inactive(self):
+        self.inactive_timer = None
+        if self.awake and not self.win.is_active() and self.pipeline \
+           and not (self.recording or self.bulb or self.busy):
+            print("camera: closed while the window is inactive", flush=True)
+            self.stop()
+            self.led(False)
+        return False
+
+    def standby(self):
+        """Closed to the background: no window, no camera, no sensor, no
+        timer, so nothing runs until the next launch (author, 2026-11-17:
+        like foot's server, for a quick start)."""
+        self.awake = False
+        self.win.hide()
+        if self.marks_timer:
+            GLib.source_remove(self.marks_timer)
+            self.marks_timer = None
+        self.stop()
+        self.led(False)
+        self.level_sensor(False)
+        if self.accel:
+            try:
+                self.accel.call_sync("ReleaseAccelerometer", None,
+                                     Gio.DBusCallFlags.NONE, 2000, None)
+            except GLib.Error:
+                pass
+            self.accel = None
+        print("standby: closed", flush=True)
+
+    def build(self):
+        Gst.init(None)
+        self.awake = False
+        # Closing goes to standby when camera standby is on in config.scm,
+        # however this instance was started (author: closed from Sway, it
+        # ended).
+        self.standing = camera_standby()
+        self.marks_timer = None
+        self.cams = []
+        style = Gtk.CssProvider()
+        style.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), style,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.win = Gtk.ApplicationWindow(application=self, title="Camera")
+        self.win.set_default_size(540, 1080)
+        self.overlay = Gtk.Overlay()
+        self.win.add(self.overlay)
+        self.view = Gtk.EventBox()
+        # Its input above the video widget, which took the taps for itself
+        # (no tap ever reached on_tap: no square, no focus; 2026-11-02).
+        self.view.set_above_child(True)
+        # Touch too: a finger may come as touch events, not a click.
+        self.view.add_events(Gdk.EventMask.BUTTON_PRESS_MASK |
+                             Gdk.EventMask.TOUCH_MASK)
+        self.view.connect("button-press-event", self.on_tap)
+        self.view.connect("touch-event", self.on_touch)
+        self.overlay.add(self.view)
+        # Where the focus is measured (author): a square at the tap,
+        # yellow while scanning, green once focused, red if it failed.
+        self.marker = Gtk.DrawingArea()
+        self.marker.set_can_focus(False)
+        self.marker.connect("draw", self.on_draw_marker)
+        self.overlay.add_overlay(self.marker)
+        self.overlay.set_overlay_pass_through(self.marker, True)
+        # The bulb's frame so far (show_preview), over the view.
+        self.preview_img = Gtk.Image(halign=Gtk.Align.CENTER,
+                                     valign=Gtk.Align.CENTER)
+        self.overlay.add_overlay(self.preview_img)
+        self.overlay.set_overlay_pass_through(self.preview_img, True)
+        self.mark = None                # (x, y, colour), or None
+        self.blink = None               # when the shutter blink started
+
+        # The controls in one column at the right edge in landscape, for
+        # the right hand, or in rows at the bottom in portrait (layout()):
+        # AF/MF and the zoom above the shutter.  On the other side, tags:
+        # FLASH, NIGHT, EV, ISO and WB always, each with its own menu or
+        # slider, then one for each other setting away from its default.
+        # ☰ (top left) shows every setting over the view.  Tags are white
+        # on grey, black on yellow when on (author, 2026-11-17).
+        self.b_flash = self.tag("FLASH OFF", lambda *_: self.toggle_dial("flash"))
+        self.b_night = self.tag("NIGHT", lambda *_: self.night_menu.popup())
+        self.b_ev = self.tag("EV 0", lambda *_: self.toggle_dial("ev"))
+        self.b_iso = self.tag("ISO AUTO", lambda *_: self.toggle_dial("iso"))
+        self.b_wb = self.tag("WB AUTO", lambda *_: self.toggle_dial("wb"))
+        self.b_speed = self.tag("S AUTO", lambda *_: self.toggle_dial("shutter"))
+        self.b_fmt = self.tag("JPG", lambda *_: self.toggle_dial("format"))
+        self.b_timer = self.button("Timer off", self.on_timer)
+        self.b_focus = self.button("AF", self.on_focus_mode)
+        # What is saved: the shape and the resolution, for photos or videos.
+        self.b_shape = self.button("", self.on_shape)
+        self.b_res = self.button("", self.on_res)
+        # Each menu a column next to its button (author, 2026-11-17).
+        self.b_zoom = self.tag("1×", lambda *_: self.zoom_panel.popup())
+        self.b_zooms = []
+        for z in ZOOMS:
+            b = self.button("%g×" % z, lambda _b, z=z: self.pick_zoom(z))
+            self.b_zooms.append((z, b))
+        self.zoom_panel = self.menu_for(self.b_zoom, [b for _, b in self.b_zooms])
+        self.b_flashes = [self.tag(m.upper(), lambda _b, m=m: self.set_flash(m))
+                          for m in FLASH_MODES]
+        self.flash_menu = self.menu_for(self.b_flash, self.b_flashes)
+        self.b_nights = [self.tag(NIGHT_LABELS[m], lambda _b, m=m: self.set_night(m))
+                         for m in NIGHT_MODES]
+        self.night_menu = self.menu_for(self.b_night, self.b_nights)
+        self.night_menu.connect("show", lambda *_: self.fill_night_menu())
+        self.b_isos = [self.tag("ISO %s" % (i or "AUTO"),
+                                lambda _b, i=i: self.set_iso(i)) for i in ISOS]
+        self.iso_menu = self.menu_for(self.b_iso, self.b_isos)
+        # PRO above AF: the shutter and ISO sliders (author).
+        # Always the manual camera: above the shutter the values in use
+        # (pro_box), then the other settings, the zoom and AUTO, which puts
+        # everything back to automatic (reset_auto()).
+        self.b_pro = self.button("PRO", lambda *_: None)
+        self.b_auto = self.tag("AUTO", lambda *_: self.reset_auto())
+        self.top = Gtk.Box(spacing=6)
+        for b in (self.b_flash, self.b_night, self.b_fmt, self.b_zoom, self.b_auto):
+            self.pill(b)
+            self.top.pack_start(b, False, False, 0)
+        # The tags: a column at the left in landscape, rows at the top in
+        # portrait (layout()).
+        self.side = Gtk.Box(spacing=8)
+        self.tags = Gtk.Box(spacing=6)
+        # (The settings' tags moved to the bottom rows; this keeps the
+        # reminders of the others away from their defaults.)
+        self.side.pack_start(self.tags, False, False, 0)
+        # Then a tag for each other setting not at its default, so one is
+        # always seen; a tap resets it.
+        self.marks = Gtk.Box(spacing=4)
+        self.side.pack_start(self.marks, False, False, 8)
+        # As wide as its longest tag can be, whatever is shown, so the
+        # sliders beside it never move (author).
+        widest = self.tag("NIGHT STACK 16 AUTO", lambda _b: None)
+        widest.show_all()               # a hidden widget measures 0
+        self.side_width = widest.get_preferred_width()[1]
+        self.overlay.add_overlay(self.side)
+        self.marked = None
+        self.main = Gtk.Box(spacing=28)
+        self.b_switch = self.button("⇆", self.on_switch)
+        self.b_shutter = self.button("", self.on_shutter)
+        self.b_shutter.get_style_context().add_class("shutter")
+        self.b_mode = self.button("Video", self.on_mode)
+        # Video above or left of the shutter, the camera switch below or
+        # right (author, 2026-11-17).
+        for b in (self.b_mode, self.b_shutter, self.b_switch):
+            self.main.pack_start(b, False, False, 0)
+        # The camera switch as large as Video beside it (author, 2026-11-16).
+        self.sides = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.BOTH)
+        self.sides.add_widget(self.b_switch)
+        self.sides.add_widget(self.b_mode)
+        self.controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                spacing=24)
+        # Pro mode: the exposure, ISO, white balance, focus and EV in use,
+        # live (A: automatic), each opening its slider (update_pro()).
+        self.pro_box = Gtk.Box(spacing=6)
+        self.pro_values = {}
+        for key in ("shutter", "iso", "wb", "focus", "ev"):
+            b = self.tag("", lambda _b, k=key: self.on_pro_value(k))
+            self.pro_values[key] = b
+            self.pro_box.pack_start(b, False, False, 0)
+        self.pro_timer = None
+        self.controls.pack_start(self.pro_box, False, False, 0)
+        self.controls.pack_start(self.top, False, False, 0)
+        self.controls.pack_start(self.main, False, False, 0)
+        for box in (self.pro_box, self.top, self.main):
+            box.set_halign(Gtk.Align.CENTER)
+            box.set_valign(Gtk.Align.CENTER)
+        self.overlay.add_overlay(self.controls)
+        # One slider at a time, horizontal, above the shutter (the dial):
+        # the manual focus, EV or the shutter speed, with buttons to its
+        # usual values.  Away from the screen's edges, where shells take
+        # swipes for themselves.
+        self.lens_scale = self.dial_scale(0.0, LENS_MAX, LENS_STEP, 0.25)
+        self.lens_scale.set_value(self.lens)
+        self.lens_scale.connect("value-changed", self.on_lens)
+        self.ev_scale = self.dial_scale(-2.0, 2.0, 1 / 3)
+        for v in (-2, -1, 0, 1, 2):
+            self.ev_scale.add_mark(v, Gtk.PositionType.BOTTOM, None)
+        self.ev_scale.set_value(self.ev)
+        self.ev_scale.connect("value-changed", self.on_ev_scale)
+        self.shutter_scale = self.dial_scale(0, len(SHUTTERS) - 1, 1)
+        self.shutter_scale.set_round_digits(0)
+        for i in range(len(SHUTTERS)):
+            self.shutter_scale.add_mark(i, Gtk.PositionType.BOTTOM, None)
+        self.shutter_scale.connect(
+            "value-changed", lambda sc: self.set_shutter(SHUTTERS[int(round(sc.get_value()))]))
+        self.dials = {
+            "focus": ("FOCUS", self.lens_scale, lambda v: lens_text(v),
+                      [("∞", lambda: self.lens_scale.set_value(0.0)),
+                       ("1 m", lambda: self.lens_scale.set_value(1.0)),
+                       ("MACRO", lambda: self.lens_scale.set_value(LENS_MAX)),
+                       ("AF", lambda: self.manual and self.on_focus_mode())]),
+            "ev": ("EXPOSURE", self.ev_scale, lambda v: ev_text(v),
+                   [("−2", lambda: self.ev_scale.set_value(-2.0)),
+                    ("0", lambda: self.ev_scale.set_value(0.0)),
+                    ("+2", lambda: self.ev_scale.set_value(2.0))]),
+            "shutter": ("SHUTTER", self.shutter_scale,
+                        lambda v: shutter_text(SHUTTERS[int(round(v))]),
+                        [("AUTO", lambda: self.shutter_scale.set_value(0)),
+                         ("1/60", lambda: self.shutter_scale.set_value(
+                             SHUTTERS.index(16667))),
+                         ("1/4", lambda: self.shutter_scale.set_value(
+                             SHUTTERS.index(250000)))]),
+        }
+        # Settings of a few values: steps on the same slider.
+        self.dial_sync = False
+        self.add_choice_dial("flash", "FLASH",
+                             [(m.upper(), m) for m in FLASH_MODES],
+                             lambda: self.flash, self.set_flash,
+                             [m.upper() for m in FLASH_MODES])
+        self.add_choice_dial("iso", "ISO",
+                             [("AUTO" if not i else str(i), i) for i in ISOS],
+                             lambda: self.iso, self.set_iso,
+                             ["AUTO", "100", "400", "1600"])
+        self.add_choice_dial("wb", "WHITE BALANCE", WB_CHOICES,
+                             lambda: self.wb, self.set_wb,
+                             ["AUTO", "LOCK", "2800K", "4000K", "5500K", "6500K"])
+        self.add_choice_dial("format", "FORMAT",
+                             [(FORMAT_LABELS[f], f) for f in FORMATS],
+                             lambda: self.fmt, self.set_format,
+                             [FORMAT_LABELS[f] for f in FORMATS])
+        self.dial_name = None
+        self.dial_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                                halign=Gtk.Align.CENTER, valign=Gtk.Align.END)
+        self.dial_box.get_style_context().add_class("dial")
+        head = Gtk.Box(spacing=12)
+        self.dial_title = Gtk.Label(label="", xalign=0)
+        self.dial_title.get_style_context().add_class("title")
+        self.dial_value = Gtk.Label(label="", xalign=1)
+        self.dial_value.get_style_context().add_class("value")
+        head.pack_start(self.dial_title, True, True, 0)
+        head.pack_end(self.dial_value, False, False, 0)
+        self.dial_box.pack_start(head, False, False, 0)
+        self.dial_stack = Gtk.Stack()
+        self.dial_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        for name, (_t, scale, fmt, _b) in self.dials.items():
+            self.dial_stack.add_named(scale, name)
+            scale.connect("value-changed", lambda _s: self.show_dial_value())
+        self.dial_box.pack_start(self.dial_stack, False, False, 0)
+        self.dial_buttons = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+        self.dial_box.pack_start(self.dial_buttons, False, False, 0)
+        self.overlay.add_overlay(self.dial_box)
+        # Compatibility names for the settings page.
+        self.pro_strip = self.dial_box
+        # ☰, bottom left: every setting over the view (refresh_settings()).
+        self.b_menu = self.button("☰", self.on_menu)
+        self.menu_corner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                   spacing=8, halign=Gtk.Align.START,
+                                   valign=Gtk.Align.END,
+                                   margin_bottom=16, margin_start=16)
+        self.menu_corner.pack_start(self.b_menu, False, False, 0)
+        self.overlay.add_overlay(self.menu_corner)
+        self.settings_view = Gtk.ScrolledWindow(halign=Gtk.Align.FILL,
+                                           valign=Gtk.Align.FILL)
+        self.settings_view.get_style_context().add_class("settings")
+        self.settings_view.set_policy(Gtk.PolicyType.AUTOMATIC,
+                                 Gtk.PolicyType.AUTOMATIC)
+        self.overlay.add_overlay(self.settings_view)
+        # The tags, the controls and ☰ stay above the overlay, usable.
+        for w in (self.side, self.controls, self.menu_corner, self.dial_box):
+            self.overlay.reorder_overlay(w, -1)
+        self.hold_until = None          # Night: when the frames are kept
+        self.bulb = None                # a bulb exposure running
+        self.additive_seconds = 2       # Night additive's exposure
+        self.stack_count = 8            # Night stack's frames
+        self.stack_shutter = 0          # Night stack's exposure, µs (0: auto)
+        self.video_rate = VIDEO_RATE    # videos' frames a second
+        self.contrast = 1.0             # photos' contrast factor
+        self.clarity = 0.0              # photos' local contrast
+        self.vibrance = 0.0             # photos' vibrance
+        self.pro = False                # pro mode: shutter and ISO sliders
+        self.shutter = 0                # exposure time, µs (0: automatic)
+        self.grid_on = False            # rule of thirds
+        self.horizon_on = False         # level line from the accelerometer
+        self.gravity = None             # its last reading, m/s²
+        self.show_zoom()
+        self.show_outputs()
+
+        # Pinch to zoom, from the window's own touch events: the view gets
+        # no touches of its own (below), and a GestureZoom on the window
+        # never zoomed (author, 2026-11-16).
+        self.touches = {}               # touch → (x, y)
+        self.win.connect("touch-event", self.on_win_touch)
+
+        # A way out: fullscreen, there was none without a keyboard (author,
+        # 2026-11-02).
+        close = Gtk.Box(halign=Gtk.Align.END, valign=Gtk.Align.START,
+                        margin_top=16, margin_end=16)
+        close.pack_start(self.button("✕", lambda *_: self.quit_now()),
+                         False, False, 0)
+        self.overlay.add_overlay(close)
+
+        top = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER,
+                      valign=Gtk.Align.START, margin_top=16)
+        self.status = Gtk.Label(label="")
+        self.status.get_style_context().add_class("status")
+        # The last photo or video: above ☰, so ☰ stays in the bottom left
+        # corner whether it is shown or not (author).
+        self.b_last = self.button("Last photo", self.on_last)
+        self.menu_corner.pack_start(self.b_last, False, False, 0)
+        self.menu_corner.reorder_child(self.b_last, 0)
+        top.pack_start(self.status, False, False, 0)
+        self.overlay.add_overlay(top)
+
+        self.win.connect("size-allocate", self.on_size)
+        # Diagnosis (2026-11-02): no tap reached the view; what does the
+        # window itself get?
+        self.win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK |
+                            Gdk.EventMask.TOUCH_MASK)
+        # The window gets the taps the view does not (2026-11-02: presses
+        # and touches logged on the window, none on the view, an overlay
+        # layer in between); buttons take theirs before it.
+        self.win.connect("button-press-event", self.on_win_press)
+        self.win.connect("destroy", lambda *_: (self.stop(), self.led(False)))
+        # The window manager's close (Super+Backspace) is a close too.
+        self.win.connect("delete-event", lambda *_: (self.quit_now(), True)[1])
+        # Behind another window or workspace, the camera closes after 2 s
+        # and opens again on return: it kept streaming hidden (2026-11-17).
+        self.win.connect("notify::is-active", self.on_active)
+        self.inactive_timer = None
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1,
+                             self.on_signal)
+        self.restore_toggles()
+
+    def button(self, label, handler):
+        b = Gtk.Button(label=label)
+        b.connect("clicked", handler)
+        return b
+
+    def pill(self, b):
+        """B in the style of the rows above the shutter."""
+        ctx = b.get_style_context()
+        ctx.remove_class("mark")
+        ctx.add_class("bar")
+        return b
+
+    def tag(self, label, handler):
+        """A small square monospace button (a setting's tag)."""
+        b = self.button(label, handler)
+        b.get_style_context().add_class("mark")
+        return b
+
+    def slider_column(self, scale, side, top, bottom, extra):
+        """SCALE between two buttons (label, handler), EXTRA below them, at
+        SIDE of the screen, its value toward the middle."""
+        scale.set_value_pos(Gtk.PositionType.LEFT if side == Gtk.Align.END
+                            else Gtk.PositionType.RIGHT)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                         halign=side, valign=Gtk.Align.CENTER)
+        column.pack_start(self.tag(*top), False, False, 0)
+        column.pack_start(scale, True, True, 0)
+        column.pack_start(self.tag(*bottom), False, False, 0)
+        column.pack_start(self.button(*extra), False, False, 0)
+        return column
+
+    def dial_scale(self, lo, hi, step, notch=None):
+        """A horizontal scale for the dial; its value shows in the head.
+        A haptic tick each NOTCH (default: each step) it moves over."""
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+        scale.set_draw_value(False)
+        scale.set_hexpand(True)
+        notch = notch or step
+        last = [round(scale.get_value() / notch)]
+
+        def moved(sc):
+            n = round(sc.get_value() / notch)
+            if n != last[0]:
+                last[0] = n
+                if not getattr(self, "dial_sync", True):
+                    self.haptic_tick()
+
+        scale.connect("value-changed", moved)
+        return scale
+
+    def haptic_tick(self):
+        """A short buzz for a slider's step (clickclack on the
+        vibrator; one kept running, a newline a buzz, at most one each
+        60 ms)."""
+        now = time.monotonic()
+        if now - getattr(self, "haptic_at", 0) < 0.06:
+            return
+        self.haptic_at = now
+        proc = getattr(self, "haptic_proc", None)
+        if proc is None or proc.poll() is not None:
+            dev = os.environ.get("PRO1X_VIBRATOR",
+                                 "/dev/input/by-path/platform-vibrator-event")
+            if not os.access(dev, os.W_OK):
+                return
+            try:
+                proc = subprocess.Popen(["clickclack", "-V", "-E", dev, "-s", "65535",
+                                         "-d", "40"], stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+            except OSError:
+                return
+            self.haptic_proc = proc
+        try:
+            proc.stdin.write(b"\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            self.haptic_proc = None
+
+    def add_choice_dial(self, name, title, choices, get, put, quick):
+        """A dial of CHOICES (label, value): GET the current value, PUT a
+        new one; QUICK the labels of its buttons."""
+        scale = self.dial_scale(0, len(choices) - 1, 1)
+        scale.set_round_digits(0)
+        for i in range(len(choices)):
+            scale.add_mark(i, Gtk.PositionType.BOTTOM, None)
+        labels = [c[0] for c in choices]
+        values = [c[1] for c in choices]
+
+        def changed(sc):
+            if self.dial_sync:
+                return
+            v = values[int(round(sc.get_value()))]
+            if v != get():
+                put(v)
+
+        scale.connect("value-changed", changed)
+        buttons = [(lab, lambda i=labels.index(lab): scale.set_value(i))
+                   for lab in quick if lab in labels]
+        self.dials[name] = (title, scale,
+                            lambda v: labels[int(round(v))], buttons)
+        self.choice_sync = getattr(self, "choice_sync", {})
+        self.choice_sync[name] = lambda: values.index(get()) if get() in values else 0
+
+    def toggle_dial(self, name):
+        """The dial NAME shown, or hidden when it already is."""
+        self.dial_name = None if self.dial_name == name else name
+        if self.dial_name == "focus" and not self.manual:
+            self.on_focus_mode()
+            return
+        self.update_dial()
+
+    def update_dial(self):
+        name = self.dial_name
+        if name == "focus" and not self.manual:
+            name = self.dial_name = None
+        if name is None:
+            self.dial_box.hide()
+            return
+        title, scale, _fmt, buttons = self.dials[name]
+        # The slider where the setting is (it may have changed elsewhere).
+        if name in getattr(self, "choice_sync", {}):
+            self.dial_sync = True
+            scale.set_value(self.choice_sync[name]())
+            self.dial_sync = False
+        self.dial_title.set_text(title)
+        self.dial_stack.set_visible_child_name(name)
+        for child in self.dial_buttons.get_children():
+            self.dial_buttons.remove(child)
+        for label, handler in buttons:
+            self.dial_buttons.pack_start(self.tag(label, lambda _b, h=handler: h()),
+                                         False, False, 0)
+        self.show_dial_value()
+        self.dial_box.show_all()
+
+    def show_dial_value(self):
+        if self.dial_name:
+            _t, scale, fmt, _b = self.dials[self.dial_name]
+            self.dial_value.set_text(fmt(scale.get_value()))
+
+    def on_format(self, *_):
+        """JPG, RAW+JPG, RAW in turn."""
+        self.set_format(FORMATS[(FORMATS.index(self.fmt) + 1) % len(FORMATS)])
+
+    def set_format(self, fmt):
+        self.fmt = fmt
+        self.show_format()
+
+    def show_format(self):
+        self.b_fmt.set_label(FORMAT_LABELS[self.fmt])
+        self.lit(self.b_fmt, self.fmt != "jpg")
+
+    def say(self, text, seconds=0):
+        self.status.set_text(text)
+        self.status.set_visible(bool(text))
+        if seconds:
+            GLib.timeout_add_seconds(seconds, lambda: self.say("") and False)
+
+    # ── the pipeline ───────────────────────────────────────────────────
+    # ── output settings ────────────────────────────────────────────────
+    @staticmethod
+    def load_settings():
+        try:
+            with open(SETTINGS) as f:
+                s = json.load(f)
+            return s if isinstance(s, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_settings(self):
+        try:
+            os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+            with open(SETTINGS + ".new", "w") as f:
+                json.dump(self.settings, f, indent=1)
+            os.replace(SETTINGS + ".new", SETTINGS)
+        except OSError as e:
+            print("settings: %s" % e, flush=True)
+
+    def stored(self):
+        """This camera's saved settings for the current mode."""
+        mode = "video" if self.video else "photo"
+        cam = self.settings.setdefault("rear" if self.cam == 0 else "front", {})
+        return cam.setdefault(mode, dict(DEFAULTS[mode]))
+
+    def out(self):
+        """The saved settings, or defaults where they are not offered now
+        (full without the 48 MP mode); the saved ones stay as they are."""
+        mode = "video" if self.video else "photo"
+        o = dict(self.stored())
+        shapes, sizes = self.choices()
+        if o.get("shape") not in shapes:
+            o["shape"] = DEFAULTS[mode]["shape"]
+        if o.get("size") not in sizes:
+            o["size"] = DEFAULTS[mode]["size"] if DEFAULTS[mode]["size"] in sizes \
+                else sizes[0]
+        return o
+
+    def choices(self):
+        """The shapes and resolutions offered now."""
+        if self.video:
+            return VIDEO_SHAPES, list(VIDEO_SIZES)
+        if self.cam != 0:
+            return PHOTO_SHAPES, ["full", "half"]
+        return PHOTO_SHAPES, (["full"] if self.wide else []) + ["binned", "half"]
+
+    def scale(self):
+        return 0.5 if self.out()["size"] == "half" else 1.0
+
+    def view_size(self):
+        o = self.out()
+        if self.video:
+            h = VIDEO_SIZES[o["size"]]
+            return (int(h * RATIOS[o["shape"]]) // 16 * 16, h)
+        return VIEWS[o["shape"]]
+
+    def start(self, size=None):
+        """The viewfinder (videos are a branch added to it later)."""
+        name, dev = self.cams[self.cam]
+        self.wide = self.cam == 0 and max_width(dev) >= STILL_48[0]
+        self.show_outputs()
+        size = size or self.view_size()
+        self.src = dev.create_element("src")
+        self.caps = Gst.ElementFactory.make("capsfilter")
+        self.caps.set_property(
+            "caps", Gst.Caps.from_string(
+                "video/x-raw,width=%d,height=%d" % size))
+        # The zoom, before the tee: what the view shows is what is kept.
+        self.crop = Gst.ElementFactory.make("videocrop")
+        self.flip = Gst.ElementFactory.make("videoflip")
+        self.tee = tee = Gst.ElementFactory.make("tee")
+        q1 = Gst.ElementFactory.make("queue")
+        # Only the newest frame waits: the view never falls behind.
+        q1.set_property("leaky", 2)
+        q1.set_property("max-size-buffers", 1)
+        # A photo's frames stay out of the view: GTK scaled each 12 or
+        # 48 MP frame on the CPU while the photo was saved.
+        q1.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER,
+                                            self.on_view_buffer)
+        # Only the view's frames are converted, for the sink; the photo's
+        # stay as libcamera made them (RGBA).
+        convert = Gst.ElementFactory.make("videoconvert")
+        sink = Gst.ElementFactory.make("gtksink")
+        sink.set_property("sync", False)
+        # No wait for a first frame at a state change: during a photo the
+        # view gets none.
+        sink.set_property("async", False)
+        q2 = Gst.ElementFactory.make("queue")
+        q2.set_property("leaky", 2)
+        q2.set_property("max-size-buffers", 1)
+        # The photo's branch holds libcamera's own buffers, uncopied: it
+        # takes frames only during a photo, and keeps none after it, or
+        # libcamera runs short of buffers and stops (2026-11-17).
+        q2.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER,
+                                            self.on_snap_buffer)
+        self.snap = Gst.ElementFactory.make("appsink")
+        for k, v in (("drop", True), ("max-buffers", 1), ("sync", False),
+                     ("emit-signals", False), ("enable-last-sample", False)):
+            self.snap.set_property(k, v)
+
+        self.pipeline = Gst.Pipeline.new("camera")
+        for e in (self.src, self.caps, self.crop, tee, q1,
+                  self.flip, convert, sink, q2, self.snap):
+            self.pipeline.add(e)
+        self.raw_sink = self.raw_branch() if self.raw_mode() else None
+        self.src.link(self.caps)
+        self.caps.link(self.crop)
+        self.crop.link(tee)
+        tee.link(q1)
+        q1.link(self.flip)
+        self.flip.link(convert)
+        convert.link(sink)
+        tee.link(q2)
+        q2.link(self.snap)
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self.on_message)
+
+        widget = sink.get_property("widget")
+        child = self.view.get_child()
+        if child:
+            self.view.remove(child)
+        self.view.add(widget)
+        widget.show()
+        self.area = active_area(dev)
+        self.size = size
+        self.orient()
+        self.apply_zoom()
+        self.apply_controls()
+        self.pipeline.set_state(Gst.State.PLAYING)
+        self.say(name.split(" ")[0], 2)
+
+    def stack_max(self):
+        """Night stack's most frames: 32 for the main camera at full size,
+        64 otherwise, so that a burst fits the 1 GB of XDG_RUNTIME_DIR."""
+        return 32 if self.cam == 0 and self.out()["size"] == "full" else 64
+
+    def raw_mode(self):
+        """Photos from the raw stream (RAW): photo mode, not the 48 MP."""
+        return (not self.video and not self.no_raw and self.cam in RAW
+                and os.access(DEVELOP, os.X_OK)
+                and not (self.cam == 0 and self.out()["size"] == "full"))
+
+    def raw_branch(self):
+        """The raw stream, from a pad of libcamerasrc's own, to an appsink
+        holding the newest frame.  Its size makes libcamera choose the
+        photo's sensor mode for both streams."""
+        pad = self.src.request_pad_simple("src_%u")
+        Gst.util_set_object_arg(pad, "stream-role", "raw")
+        caps = Gst.ElementFactory.make("capsfilter")
+        caps.set_property("caps", Gst.Caps.from_string(
+            "video/x-bayer,width=%d,height=%d" % RAW[self.cam]))
+        q = Gst.ElementFactory.make("queue")
+        q.set_property("leaky", 2)
+        q.set_property("max-size-buffers", 1)
+        sink = Gst.ElementFactory.make("appsink")
+        for k, v in (("drop", True), ("max-buffers", 1), ("sync", False),
+                     ("async", False), ("enable-last-sample", False)):
+            sink.set_property(k, v)
+        for e in (caps, q, sink):
+            self.pipeline.add(e)
+        pad.link(caps.get_static_pad("sink"))
+        caps.link(q)
+        q.link(sink)
+        return sink
+
+    def recording_branch(self, path):
+        """Frames at a steady size (the zoom changes the crop's), turned as
+        the photos are, to the encoder; the microphone beside them.  The
+        encoder is never asked to drain: the end of stream is sent after it
+        (stop_recording).  A drain stuck with the viewfinder's other branches
+        attached, and stopping the pipeline then froze the phone (2026-11-16,
+        twice; stopping without a drain never did).  libcamera's buffers come
+        straight from the tee, so the first step copies them (to NV12) and
+        holds one at most: holding more (a queue of 4, videorate's previous
+        frame) stopped the camera, which has four.  The file sink does not
+        wait for a preroll: added to a playing pipeline, it never got one
+        and the muxer stalled (2026-11-17)."""
+        # Turned as a photo taken now would be (turn()): as the view, then
+        # as held when the display stayed portrait (author, 2026-11-17:
+        # videos played the wrong way round).
+        turn = {90: "counterclockwise", 270: "clockwise", 180: "rotate-180"
+                }.get(self.turn(self.held(), self.method()), "none")
+        width, height = self.view_size()
+        desc = (
+            "queue max-size-buffers=1 leaky=downstream ! "
+            "videoconvert ! video/x-raw,format=NV12 ! videoscale ! "
+            "videorate drop-only=true max-rate=%d ! "
+            "video/x-raw,width=%d,height=%d,framerate=%d/1 ! "
+            "videoflip method=%s ! "
+            'v4l2h264enc extra-controls="controls,video_gop_size=%d,'
+            "h264_i_frame_period=%d,h264_minimum_qp_value=%d,"
+            'h264_i_frame_minimum_qp_value=%d,h264_p_frame_minimum_qp_value=%d;" ! '
+            # MP4 (H.264 from the hardware encoder, Opus), in fragments of
+            # 1 s, so a recording cut short stays playable (author: MP4
+            # rather than MKV; WebM would need a software VP8/VP9 encoder).
+            "h264parse name=parse ! queue ! mp4mux name=mux fragment-duration=1000 ! "
+            "filesink name=file async=false "
+            "pulsesrc name=mic ! queue ! audioconvert ! audioresample ! opusenc ! "
+            "queue name=aq ! mux."
+            % (self.video_rate, width, height, self.video_rate, turn,
+               self.video_rate, self.video_rate, VIDEO_MIN_QP, VIDEO_MIN_QP,
+               VIDEO_MIN_QP))
+        branch = Gst.parse_bin_from_description(desc, True)
+        branch.get_by_name("file").set_property("location", path)
+        return branch
+
+    def on_view_buffer(self, pad, info):
+        return Gst.PadProbeReturn.DROP if self.shooting else Gst.PadProbeReturn.OK
+
+    def on_snap_buffer(self, pad, info):
+        return Gst.PadProbeReturn.OK if self.shooting else Gst.PadProbeReturn.DROP
+
+    def on_message(self, bus, msg):
+        if msg.type == Gst.MessageType.ERROR:
+            err, debug = msg.parse_error()
+            print("pipeline: %s (%s)" % (err.message, debug), flush=True)
+            if self.raw_sink is not None and not self.no_raw:
+                # Photos by the mode switch again, until the app restarts.
+                print("raw stream: failed, photos by a mode switch", flush=True)
+                self.no_raw = True
+                GLib.idle_add(self.restart)
+                return
+            if self.recording:
+                self.say("Video stopped: %s" % err.message, 4)
+                self.recorded()
+
+    @staticmethod
+    def locked_flag():
+        """There while this is open over the lock screen (pro1x-lock
+        --app-unlock)."""
+        return os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "pro1x-locked-app")
+
+    def quit_now(self):
+        """Out at once, always: closing could hang (author, 2026-11-03, with no
+        camera found), and over the lock screen a window left behind is a way
+        in.  At most 1.5 s for the pipeline and LED, then the process ends.
+        Over the lock screen, the lock comes first, and pro1x-open closes this
+        behind it, so the session never shows (author, 2026-11-03)."""
+        if os.path.exists(self.locked_flag()):
+            # The desktop's lock screen stays over the session by itself.
+            threading.Timer(5, os._exit, (0,)).start()
+            return
+        if self.rec:
+            # The video's end first, so its file is whole.
+            self.close_branch()
+            self.rec_closed.wait(1)
+            self.recorded()
+        if self.standing:
+            self.standby()
+            return
+        threading.Timer(1.5, os._exit, (0,)).start()
+        self.win.hide()
+        self.stop()
+        self.led(False)
+        os._exit(0)
+
+    def restart(self):
+        self.stop()
+        self.start()
+        return False
+
+    def stop(self):
+        if self.pipeline:
+            self.pipeline.get_bus().remove_signal_watch()
+            self.pipeline.set_state(Gst.State.NULL)
+            self.pipeline = None
+
+    def resize(self, size, carry=None):
+        """The same camera at another sensor mode (a state cycle).  CARRY:
+        (exposure time, analogue gain, lens position) to hold during it,
+        else automatic again.  READY keeps the camera open; NULL closed
+        it, and libcamera started over without the viewfinder's state."""
+        self.pipeline.set_state(Gst.State.READY)
+        self.caps.set_property(
+            "caps", Gst.Caps.from_string(
+                "video/x-raw,width=%d,height=%d" % size))
+        self.size = size
+        self.apply_zoom()
+        self.apply_controls(carry)
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def current(self):
+        """The viewfinder's exposure time (µs) and gain, from the last
+        frame's metadata (libcamerasrc reads them back: moWerk's patch
+        0014), or None."""
+        try:
+            exp = self.src.get_property("exposure-time")
+            gain = self.src.get_property("analogue-gain")
+        except TypeError:
+            return None
+        print("viewfinder: exposure %s µs, gain %s" % (exp, gain), flush=True)
+        return (exp, gain) if exp and exp > 0 else None
+
+    def focus_controls(self):
+        """Manual: the lens where the slider is.  Auto: one scan, then the
+        focus is held until the next tap (AfModeAuto, moWerk's patch 0015).
+        Manual mode used to hold it, but kept scanning: libcamera had no
+        manual focus before patch 0020 (author: taps did not refocus, a
+        video focused again at its start)."""
+        if self.manual:
+            self.src.set_property("af-mode", 0)
+            self.src.set_property("lens-position", self.lens)
+            self.lens_at = self.lens
+        else:
+            # Continuous: the pro1x IPA focuses at the start and again when
+            # the scene changes; a tap moves the window (AfModeAuto would
+            # wait for a trigger, as libcamera specifies it).
+            self.src.set_property("af-mode", 2)
+
+    def wb_controls(self):
+        """The white balance automatic, locked at the temperature it had, or
+        at a chosen one (AwbEnable off and ColourTemperature, which the IPA
+        turns into gains on its calibrated curve), photos included."""
+        try:
+            if self.wb == "auto":
+                self.src.set_property("awb-enable", True)
+                return
+            self.src.set_property("awb-enable", False)
+            ct = self.wb_lock_ct if self.wb == "lock" else self.wb
+            self.src.set_property("colour-temperature", int(ct))
+        except TypeError:
+            pass
+
+    def look_controls(self):
+        """Contrast and vibrance shown in the viewfinder (author): libcamera's
+        contrast exponent is tan(contrast pi/4), so the factor's arctangent;
+        saturation above 1 is vibrance (libcamera patch 0037).  Photos read
+        the contrast back from the frame and add their own vibrance."""
+        self.src.set_property("contrast", math.atan(self.contrast) * 4 / math.pi)
+        self.src.set_property("saturation", 1.0 + self.vibrance)
+
+    def apply_controls(self, carry=None):
+        # The same focus for the photo: libcamera keeps a found one over the
+        # mode switch (moWerk's patch 0017).
+        self.focus_controls()
+        self.wb_controls()
+        self.look_controls()
+        if carry:
+            # The photo: exposure and gain as in the viewfinder.  At the mode
+            # switch the automatic exposure started from its minimum, and
+            # the photo was black (seen, 2026-11-01).
+            exp, gain = carry
+            self.src.set_property("exposure-time-mode", 1)      # manual
+            self.src.set_property("exposure-time", int(exp))
+            self.src.set_property("analogue-gain-mode", 1)
+            self.src.set_property("analogue-gain",
+                                  self.iso / 100.0 if self.iso else gain)
+            return
+        if self.shutter:
+            self.src.set_property("exposure-time-mode", 1)      # manual
+            self.src.set_property("exposure-time", self.shutter)
+        else:
+            self.src.set_property("exposure-time-mode", 0)      # auto
+        if self.iso:
+            self.src.set_property("analogue-gain-mode", 1)       # manual
+            self.src.set_property("analogue-gain", self.iso / 100.0)
+        else:
+            self.src.set_property("analogue-gain-mode", 0)       # auto
+        self.src.set_property("exposure-value", self.ev)
+
+    # ── orientation ────────────────────────────────────────────────────
+    def on_size(self, win, rect):
+        transform = display_transform()
+        if transform != getattr(self, "transform", None):
+            self.transform = transform
+            self.portrait = transform in ("normal", "180")
+            self.orient()
+        size = (rect.width, rect.height)
+        if size != getattr(self, "laid_out", None):
+            self.laid_out = size
+            GLib.idle_add(self.layout)
+
+    def layout(self):
+        """Landscape: the controls in a column at the right edge, the
+        shutter in its middle, the focus slider beside it.  Portrait: rows
+        at the bottom, the slider at the right edge.  The slider is about
+        the short edge long either way (author, 2026-11-17)."""
+        w, h = self.win.get_size()
+        wide = w > h
+        vertical, horizontal = Gtk.Orientation.VERTICAL, Gtk.Orientation.HORIZONTAL
+        for box in (self.pro_box, self.top, self.main):
+            box.set_orientation(vertical if wide else horizontal)
+        # The values: a row above the others in portrait, a column at the
+        # left edge in landscape (where the tags were).
+        parent = self.pro_box.get_parent()
+        want = self.side if wide else self.controls
+        if parent is not want:
+            if parent:
+                parent.remove(self.pro_box)
+            want.pack_start(self.pro_box, False, False, 0)
+            want.reorder_child(self.pro_box, 0)
+        self.pro_box.set_halign(Gtk.Align.START if wide else Gtk.Align.CENTER)
+        # Rows above the shutter in portrait; columns beside each other at
+        # the right edge in landscape.
+        self.controls.set_orientation(horizontal if wide else vertical)
+        self.controls.set_spacing(16 if wide else 12)
+        # The tags in a column at the left in landscape, in rows at the top
+        # in portrait (below the status line and the close button).
+        self.side.set_orientation(vertical)
+        for box in (self.tags, self.marks):
+            box.set_orientation(vertical if wide else horizontal)
+        self.side.set_size_request(self.side_width if wide else -1, -1)
+        self.main.set_spacing(20 if wide else 28)
+        if wide:
+            self.controls.set_halign(Gtk.Align.END)
+            self.controls.set_valign(Gtk.Align.CENTER)
+            self.controls.set_margin_end(16)
+            self.controls.set_margin_bottom(0)
+            self.side.set_halign(Gtk.Align.START)
+            self.side.set_valign(Gtk.Align.CENTER)
+            self.side.set_margin_start(16)
+            self.side.set_margin_top(0)
+        else:
+            self.controls.set_halign(Gtk.Align.CENTER)
+            self.controls.set_valign(Gtk.Align.END)
+            self.controls.set_margin_end(0)
+            self.controls.set_margin_bottom(16)
+            self.side.set_halign(Gtk.Align.CENTER)
+            self.side.set_valign(Gtk.Align.START)
+            self.side.set_margin_start(0)
+            self.side.set_margin_top(64)
+        # The menus open next to their buttons, toward the view.
+        self.zoom_panel.set_position(Gtk.PositionType.LEFT if wide
+                                     else Gtk.PositionType.TOP)
+        for menu in (self.flash_menu, self.night_menu, self.iso_menu):
+            menu.set_position(Gtk.PositionType.RIGHT if wide
+                              else Gtk.PositionType.BOTTOM)
+        # The dial above the controls in portrait, beside them at the
+        # bottom in landscape; most of the short edge long.
+        if wide:
+            self.dial_box.set_halign(Gtk.Align.CENTER)
+            self.dial_box.set_margin_bottom(16)
+            self.dial_box.set_margin_end(self.controls.get_allocated_width() + 16)
+            self.dial_box.set_margin_start(self.side.get_allocated_width() + 16)
+        else:
+            self.dial_box.set_halign(Gtk.Align.CENTER)
+            self.dial_box.set_margin_bottom(self.controls.get_allocated_height() + 28)
+            self.dial_box.set_margin_end(0)
+            self.dial_box.set_margin_start(0)
+        self.dial_stack.set_size_request(int(min(w, h) * 0.75), -1)
+        return False
+
+    def marks_wanted(self):
+        """(label, reset) for each setting away from its default."""
+        marks = []
+        if self.timer:
+            marks.append(("TIMER %dS" % self.timer,
+                          lambda: self.reset_cycle("timer", TIMERS, self.on_timer)))
+        if self.contrast != 1.0:
+            marks.append(("CONTR " + level_mark(CONTRASTS, self.contrast),
+                          lambda: setattr(self, "contrast", 1.0)))
+        if self.clarity:
+            marks.append(("CLARI " + level_mark(CLARITIES, self.clarity),
+                          lambda: setattr(self, "clarity", 0.0)))
+        if self.vibrance:
+            marks.append(("VIBR " + level_mark(VIBRANCES, self.vibrance),
+                          lambda: setattr(self, "vibrance", 0.0)))
+        if self.shutter:
+            marks.append((shutter_text(self.shutter),
+                          lambda: self.set_shutter(0)))
+        mode = "video" if self.video else "photo"
+        shapes, sizes = self.choices()
+        o = self.out()
+        default_size = DEFAULTS[mode]["size"] if DEFAULTS[mode]["size"] in sizes \
+            else sizes[0]
+        if o["shape"] != DEFAULTS[mode]["shape"]:
+            marks.append((o["shape"], lambda: self.reset_output(
+                "shape", DEFAULTS[mode]["shape"])))
+        if o["size"] != default_size:
+            marks.append((self.b_res.get_label().replace(" ", ""),
+                          lambda: self.reset_output("size", default_size)))
+        return marks
+
+    def toggles(self):
+        return {k: getattr(self, k) for k in KEPT}
+
+    def restore_toggles(self):
+        """The toggles as they were when the app last ran (author), from
+        the settings file; the torch is not lit again."""
+        kept = self.settings.get("toggles", {})
+        for k in KEPT:
+            if k in kept and type(kept[k]) is type(getattr(self, k)):
+                setattr(self, k, kept[k])
+        if self.flash not in FLASH_MODES or self.flash == "torch":
+            self.flash = "off"
+        self.b_flash.set_label("FLASH %s" % self.flash.upper())
+        for m, b in zip(FLASH_MODES, self.b_flashes):
+            self.lit(b, m == self.flash)
+        self.lit(self.b_flash, self.flash != "off")
+        if self.timer not in TIMERS:
+            self.timer = 0
+        self.b_timer.set_label("Timer %s" % ("%d s" % self.timer
+                                             if self.timer else "off"))
+        self.lit(self.b_timer, bool(self.timer))
+        if self.iso not in ISOS:
+            self.iso = 0
+        self.b_iso.set_label("ISO %s" % (self.iso or "AUTO"))
+        self.lit(self.b_iso, bool(self.iso))
+        for i, b in zip(ISOS, self.b_isos):
+            self.lit(b, i == self.iso)
+        if self.night not in NIGHT_MODES:
+            self.night = "off"
+        self.b_night.set_label(self.night_label())
+        self.lit(self.b_night, self.night != "off")
+        if self.shutter in SHUTTERS:
+            self.shutter_scale.set_value(SHUTTERS.index(self.shutter))
+        else:
+            self.shutter = 0
+        self.set_shutter(self.shutter)
+        if self.fmt not in FORMATS:
+            self.fmt = "jpg"
+        self.show_format()
+        if self.wb not in [v for _, v in WB_CHOICES] or self.wb == "lock":
+            self.wb = "auto"
+        self.set_wb(self.wb)
+        self.lit(self.b_pro, self.pro)
+        self.saved_toggles = self.toggles()
+
+    def update_marks(self):
+        # The toggles saved when they change (author: they persist).
+        if self.toggles() != getattr(self, "saved_toggles", None):
+            self.saved_toggles = self.toggles()
+            self.settings["toggles"] = self.saved_toggles
+            self.save_settings()
+            if self.pipeline and not self.busy:
+                self.look_controls()
+        marks = self.marks_wanted()
+        labels = [m[0] for m in marks]
+        if labels != self.marked:
+            self.marked = labels
+            for child in self.marks.get_children():
+                self.marks.remove(child)
+            for label, reset in marks:
+                b = Gtk.Button(label=label)
+                b.get_style_context().add_class("mark")
+                b.connect("clicked", lambda _b, r=reset: r())
+                self.marks.pack_start(b, False, False, 0)
+            self.marks.show_all()
+        return True
+
+    def reset_cycle(self, attr, values, handler):
+        """A cycling setting back to its first value, by its own handler."""
+        setattr(self, attr, values[-1])
+        handler()
+
+    def set_video_size(self, size):
+        """The videos' resolution, saved, whichever mode is shown."""
+        if self.busy or self.recording:
+            return
+        cam = self.settings.setdefault("rear" if self.cam == 0 else "front", {})
+        cam.setdefault("video", dict(DEFAULTS["video"]))["size"] = size
+        self.save_settings()
+        if self.video:
+            self.outputs_changed()
+
+    def reset_output(self, key, value):
+        if self.busy or self.recording:
+            return
+        self.stored()[key] = value
+        self.save_settings()
+        self.outputs_changed()
+
+    def menu_for(self, button, items):
+        """A column of ITEMS next to BUTTON, closed by a tap elsewhere."""
+        menu = Gtk.Popover(relative_to=button)
+        menu.get_style_context().add_class("panel")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin=8)
+        for b in items:
+            box.pack_start(b, False, False, 0)
+        box.show_all()
+        menu.add(box)
+        return menu
+
+    def pick_zoom(self, z):
+        self.set_zoom(z)
+        self.zoom_panel.popdown()
+
+    def set_flash(self, mode):
+        self.flash = FLASH_MODES[FLASH_MODES.index(mode) - 1]
+        self.on_flash()
+        self.flash_menu.popdown()
+        self.refresh_settings()
+
+    def on_menu(self, *_):
+        """Every setting over the view, or the view again."""
+        if self.settings_view.get_visible():
+            self.settings_view.hide()
+            return
+        self.settings_shown = True
+        self.refresh_settings()
+        self.settings_view.show_all()
+
+    def refresh_settings(self):
+        """The settings overlay: a column for each setting, its choices in
+        lines (the one in use yellow), EV and focus as sliders."""
+        if not getattr(self, "settings_view", None) or \
+           not (self.settings_view.get_visible() or getattr(self, "settings_shown", False)):
+            return
+        self.settings_shown = False
+        child = self.settings_view.get_child()
+        if child:
+            self.settings_view.remove(child)
+        # Between the tags and the controls, so nothing overlaps them: the
+        # choices above, EV (and the focus distance in MF) across the
+        # middle, the picture's options below (author, 2026-11-17).
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        wide = self.win.get_size()[0] > self.win.get_size()[1]
+        # Landscape: right of the tag column; portrait: below the tag rows.
+        left = self.side.get_allocated_width() + 24 if wide else 16
+        right = self.controls.get_allocated_width() + 32 if wide else 16
+        page.set_margin_start(left)
+        page.set_margin_end(right)
+        page.set_margin_top(16 if wide else self.side.get_allocated_height() + 80)
+        page.set_margin_bottom(16 if wide else self.controls.get_allocated_height() + 32)
+        shapes, sizes = self.choices()
+        o = self.out()
+
+        def row():
+            # The page's whole width (halign START shrank it to one column a
+            # line, 2026-11-18); each column kept at its own width from the
+            # left, so a group growing pushes only what is to its right
+            # (author).
+            flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE,
+                               homogeneous=False, row_spacing=12,
+                               column_spacing=12, valign=Gtk.Align.START)
+            flow.set_max_children_per_line(12)
+            page.pack_start(flow, False, False, 0)
+            return flow
+
+        def column(flow, title, items, rows=0):
+            # ROWS: room kept for the most choices the column can have, so
+            # the others do not move when it changes (author).
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            head = Gtk.Label(label=title)
+            head.get_style_context().add_class("head")
+            box.pack_start(head, False, False, 0)
+            for label, on, handler in items:
+                b = self.tag(label, lambda _b, h=handler: (h(), self.refresh_settings()))
+                self.lit(b, on)
+                box.pack_start(b, False, False, 0)
+            for _ in range(rows - len(items)):
+                b = self.tag(" ", lambda _b: None)
+                b.set_opacity(0)
+                b.set_sensitive(False)
+                box.pack_start(b, False, False, 0)
+            flow.add(box)
+
+        def slider(title, scale_of, into):
+            # About three columns wide, not across the screen (author).
+            box = Gtk.Box(spacing=12, halign=Gtk.Align.START)
+            head = Gtk.Label(label=title)
+            head.get_style_context().add_class("head")
+            box.pack_start(head, False, False, 0)
+            scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL,
+                              adjustment=scale_of.get_adjustment())
+            scale.connect("format-value", lambda *a: scale_of.emit("format-value", a[1]))
+            scale.set_size_request(300, -1)
+            box.pack_start(scale, False, False, 0)
+            into.pack_start(box, False, False, 0)
+            return box
+
+        top = row()
+        column(top, "FLASH", [(m.upper(), m == self.flash,
+                               lambda m=m: self.set_flash(m)) for m in FLASH_MODES])
+        top.add(self.night_group(lambda h: (h(), self.refresh_settings())))
+        column(top, "TIMER", [("%d S" % t if t else "OFF", t == self.timer,
+                               lambda t=t: self.reset_cycle("timer", [t, t], self.on_timer))
+                              for t in TIMERS])
+        column(top, "ISO", [("%s" % (i or "AUTO"), i == self.iso,
+                             lambda i=i: self.set_iso(i)) for i in ISOS])
+        column(top, "WB", [(l, v == self.wb, lambda v=v: self.set_wb(v))
+                           for l, v in WB_CHOICES if v in ("auto", "lock", 2800, 4000, 5500, 6500)])
+        column(top, "FOCUS", [("AF", not self.manual,
+                               lambda: self.manual and self.on_focus_mode()),
+                              ("MF", self.manual,
+                               lambda: self.manual or self.on_focus_mode())])
+        column(top, "ZOOM", [("%g×" % z, abs(z - self.zoom) < 0.05,
+                              lambda z=z: self.set_zoom(z)) for z in ZOOMS])
+        # EV and the focus distance side by side in landscape, one above the
+        # other in portrait (author).
+        sliders = Gtk.Box(spacing=32, orientation=Gtk.Orientation.HORIZONTAL
+                          if wide else Gtk.Orientation.VERTICAL)
+        page.pack_start(sliders, False, False, 0)
+        slider("EV", self.ev_scale, sliders)
+        # The focus slider's place kept while autofocus is on.
+        focus = slider("FOCUS", self.lens_scale, sliders)
+        if not self.manual:
+            focus.set_opacity(0)
+            focus.set_sensitive(False)
+        bottom = row()
+        # Related settings joined by a line, as Night and its choices
+        # (author): the picture's shape and size, video's size and rate,
+        # the photos' look, the aiming aids.
+        pick = lambda h: (h(), self.refresh_settings())
+        bottom.add(self.linked_group([
+            ("RATIO", [(v, v == o["shape"], lambda v=v: self.reset_output("shape", v))
+                       for v in shapes]),
+            ("RESOLUTION", [(v.upper(), v == o["size"],
+                             lambda v=v: self.reset_output("size", v)) for v in sizes])],
+            max(len(PHOTO_SHAPES), len(VIDEO_SHAPES), 3, len(VIDEO_SIZES)), pick))
+        column(bottom, "CAMERA", [("MAIN", self.cam == 0,
+                                   lambda: self.cam != 0 and self.on_switch()),
+                                  ("FRONT", self.cam != 0,
+                                   lambda: self.cam == 0 and self.on_switch())])
+        vstore = self.settings.setdefault("rear" if self.cam == 0 else "front",
+                                          {}).setdefault("video", dict(DEFAULTS["video"]))
+        bottom.add(self.linked_group([
+            ("VIDEO", [(v.upper(), vstore.get("size") == v,
+                        lambda v=v: self.set_video_size(v)) for v in VIDEO_SIZES]),
+            ("FPS", [("%d" % r, r == self.video_rate,
+                      lambda r=r: setattr(self, "video_rate", r))
+                     for r in VIDEO_RATES])],
+            max(len(VIDEO_SIZES), len(VIDEO_RATES)), pick))
+        bottom.add(self.linked_group([
+            ("CONTRAST", [(n, abs(v - self.contrast) < 0.01,
+                           lambda v=v: setattr(self, "contrast", v)) for n, v in CONTRASTS]),
+            ("CLARITY", [(n, abs(v - self.clarity) < 0.01,
+                          lambda v=v: setattr(self, "clarity", v)) for n, v in CLARITIES]),
+            ("VIBRANCE", [(n, abs(v - self.vibrance) < 0.01,
+                           lambda v=v: setattr(self, "vibrance", v)) for n, v in VIBRANCES])],
+            max(len(CONTRASTS), len(CLARITIES), len(VIBRANCES)), pick))
+        bottom.add(self.linked_group([
+            ("GRID", [("OFF", not self.grid_on, lambda: self.set_aid("grid_on", False)),
+                      ("THIRDS", self.grid_on, lambda: self.set_aid("grid_on", True))]),
+            ("HORIZON", [("OFF", not self.horizon_on, lambda: self.set_aid("horizon_on", False)),
+                         ("ON", self.horizon_on, lambda: self.set_aid("horizon_on", True))])],
+            2, pick))
+        # Columns at their own width, not stretched to share a line's room.
+        for flow in (top, bottom):
+            for child in flow.get_children():
+                child.set_halign(Gtk.Align.START)
+        # A tap anywhere but on a control closes the page (the controls take
+        # their own taps first).
+        catcher = Gtk.EventBox()
+        catcher.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
+        catcher.connect("button-press-event", lambda *_: self.close_settings())
+        catcher.connect("touch-event", lambda _w, e: e.type == Gdk.EventType.TOUCH_BEGIN
+                        and self.close_settings())
+        catcher.add(page)
+        self.settings_view.add(catcher)
+        self.settings_view.show_all()
+
+    def close_settings(self):
+        self.settings_view.hide()
+        return True
+
+    def picture_rect(self, area):
+        """The picture's rectangle in AREA: the shape's region fitted in,
+        bars around it (as on_tap maps a tap)."""
+        w, h = area.get_allocated_width(), area.get_allocated_height()
+        if not getattr(self, "size", None):
+            return 0, 0, w, h
+        rw, rh = self.region()
+        aspect = rw / rh
+        if self.method() in ("clockwise", "counterclockwise"):
+            aspect = 1 / aspect
+        dw, dh = (h * aspect, h) if w / h > aspect else (w, w / aspect)
+        return (w - dw) / 2, (h - dh) / 2, dw, dh
+
+    def draw_aids(self, area, cr):
+        """The rule of thirds and the level line, over the picture."""
+        if not (self.grid_on or self.horizon_on):
+            return
+        x, y, w, h = self.picture_rect(area)
+        if self.grid_on:
+            cr.set_source_rgba(1, 1, 1, 0.45)
+            cr.set_line_width(1)
+            for i in (1, 2):
+                cr.move_to(x + w * i / 3, y)
+                cr.line_to(x + w * i / 3, y + h)
+                cr.move_to(x, y + h * i / 3)
+                cr.line_to(x + w, y + h * i / 3)
+            cr.stroke()
+        g = self.gravity
+        if self.horizon_on and g:
+            gx, gy, gz = g
+            # The sensor's axes on the window, for the display's turn: in
+            # the keyboard landscape (90) gravity lies along the sensor's
+            # +X when the phone is held level (seen on the phone).
+            wx, wy = {"normal": (gx, -gy), "90": (gy, gx), "180": (-gx, gy),
+                      "270": (-gy, -gx)}.get(getattr(self, "transform", "normal"),
+                                             (gx, -gy))
+            if math.hypot(wx, wy) < 2.0:      # lying flat: no level to show
+                return
+            angle = math.atan2(wy, wx) - math.pi / 2     # 0 when level
+            tilt = math.degrees(angle)
+            tilt = (tilt + 180) % 360 - 180
+            level = abs(tilt) < 1.0
+            cr.set_source_rgba(*((0.3, 0.9, 0.3, 0.9) if level else (1, 1, 1, 0.8)))
+            cr.set_line_width(2)
+            cx, cy, r = x + w / 2, y + h / 2, min(w, h) * 0.35
+            cr.move_to(cx - r * math.cos(angle), cy - r * math.sin(angle))
+            cr.line_to(cx + r * math.cos(angle), cy + r * math.sin(angle))
+            cr.stroke()
+
+    def level_sensor(self, on):
+        """The accelerometer's readings (libssc's ssccli, about 30 a
+        second) while the level line is shown and the camera open.  ssccli
+        ends by itself after about 180 readings (10-15 s, measured
+        2026-11-18: the line froze), so it is started again each time."""
+        if not on:
+            self.level_on = False
+            proc = getattr(self, "level_proc", None)
+            if proc:
+                proc.terminate()
+                self.level_proc = None
+            self.gravity = None
+            return
+        if getattr(self, "level_on", False):
+            return
+        self.level_on = True
+        # One reader at a time: an off and on again ends the old one.
+        self.level_gen = gen = getattr(self, "level_gen", 0) + 1
+        pattern = re.compile(r"X=(-?[0-9.]+) Y=(-?[0-9.]+) Z=(-?[0-9.]+)")
+
+        def read():
+            while self.level_on and gen == self.level_gen:
+                try:
+                    proc = subprocess.Popen([ssccli(), "--sensor", "accelerometer"],
+                                            stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True)
+                except OSError as e:
+                    print("level: %s" % e, flush=True)
+                    return
+                self.level_proc = proc
+                started = time.monotonic()
+                for line in proc.stdout:
+                    m = pattern.search(line)
+                    if m:
+                        self.gravity = tuple(float(v) for v in m.groups())
+                        now = time.monotonic()
+                        if now - getattr(self, "level_drawn", 0) > 0.1:
+                            self.level_drawn = now
+                            GLib.idle_add(self.marker.queue_draw)
+                proc.wait()
+                # Not in a tight loop if it fails at once.
+                time.sleep(0.1 if time.monotonic() - started > 2 else 2)
+        threading.Thread(target=read, daemon=True).start()
+
+    def set_pro(self, on):
+        """Pro mode: what the camera uses shown live, each set by hand from
+        its slider; out of it, everything automatic again at once."""
+        self.show_pro()
+        if on:
+            return
+        self.reset_auto()
+
+    def reset_auto(self):
+        """Everything back to automatic: shutter, ISO, white balance, EV and
+        focus."""
+        self.dial_name = None
+        if self.shutter:
+            self.shutter_scale.set_value(0)
+            self.set_shutter(0)
+        if self.iso:
+            self.set_iso(0)
+        if self.wb != "auto":
+            self.set_wb("auto")
+        if self.ev:
+            self.ev_scale.set_value(0.0)
+        if self.manual:
+            self.on_focus_mode()
+        self.update_dial()
+
+    def show_pro(self):
+        """The values in use, always shown, kept up to date."""
+        self.pro = on = True
+        self.pro_box.set_visible(on)
+        if on:
+            self.update_pro()
+            if self.pro_timer is None:
+                self.pro_timer = GLib.timeout_add(400, self.update_pro)
+
+    def on_pro_value(self, key):
+        """A value of the strip: its slider (focus: manual from where the
+        autofocus left the lens)."""
+        if key == "focus" and not self.manual:
+            self.on_focus_mode()
+            return
+        self.toggle_dial(key)
+
+    def live(self, name, default=None):
+        """A value libcamera reports for the frames (libcamerasrc reads the
+        metadata back), or DEFAULT."""
+        try:
+            v = self.src.get_property(name) if self.pipeline else None
+        except (TypeError, AttributeError):
+            v = None
+        return default if v is None else v
+
+    def update_pro(self):
+        """The strip's values: chosen ones lit, automatic ones as the camera
+        has them now, marked A."""
+        if not self.pro:
+            self.pro_timer = None
+            return False
+        if not self.awake:
+            return True
+        exp = self.live("exposure-time", 0)
+        gain = self.live("analogue-gain", 0.0)
+        ct = self.live("colour-temperature", 0)
+        lens = self.live("lens-position", self.lens)
+        values = {
+            "shutter": ("S " + shutter_text(self.shutter) if self.shutter else
+                        "S A " + (shutter_text(exp) if exp else "–"), bool(self.shutter)),
+            "iso": ("ISO %d" % self.iso if self.iso else
+                    "ISO A %d" % round(gain * 100) if gain else "ISO A", bool(self.iso)),
+            "wb": (("WB LOCK" if self.wb == "lock" else "WB %dK" % self.wb)
+                   if self.wb != "auto" else
+                   "WB A %dK" % ct if ct else "WB A", self.wb != "auto"),
+            "focus": (("MF " if self.manual else "AF ") + lens_text(float(lens)),
+                      self.manual),
+            "ev": ("EV " + ev_text(self.ev), bool(self.ev)),
+        }
+        for key, (text, chosen) in values.items():
+            b = self.pro_values[key]
+            if b.get_label() != text:
+                b.set_label(text)
+            self.lit(b, chosen)
+        return True
+
+    def set_shutter(self, us):
+        self.shutter = us
+        self.b_speed.set_label("S " + (shutter_text(us) if us else "AUTO"))
+        self.lit(self.b_speed, bool(us))
+        if self.pipeline and not self.busy:
+            self.apply_controls()
+
+    def set_aid(self, attr, on):
+        setattr(self, attr, on)
+        if attr == "horizon_on":
+            self.level_sensor(on)
+        self.marker.queue_draw()
+
+    def method(self):
+        # The table is in Sway's names (clockwise); wlr-randr gives
+        # wlroots' (counterclockwise): their 90 and 270 swap.
+        t = {"90": "270", "270": "90"}.get(getattr(self, "transform", "normal"),
+                                         getattr(self, "transform", "normal"))
+        rear, front = VIEW_TURN.get(t, VIEW_TURN["normal"])
+        return front if self.cam != 0 else rear
+
+    def orient(self):
+        """The rear sensor's frames are landscape with the phone's top to
+        their left (seen on the phone, 2026-11-01); the front one is
+        mirrored."""
+        if not self.pipeline:
+            return
+        self.flip.set_property("method", self.method())
+        print("orient: display %s, %s camera, turn %s"
+              % (getattr(self, "transform", "?"),
+                 "front" if self.cam != 0 else "rear", self.method()),
+              flush=True)
+
+    # ── controls ───────────────────────────────────────────────────────
+    def on_switch(self, *_):
+        if self.busy or self.recording or len(self.cams) < 2:
+            return
+        self.stop()
+        self.cam = (self.cam + 1) % len(self.cams)
+        self.zoom = 1.0
+        self.show_zoom()
+        self.start()
+
+    def on_flash(self, *_):
+        self.flash = FLASH_MODES[(FLASH_MODES.index(self.flash) + 1)
+                                 % len(FLASH_MODES)]
+        self.b_flash.set_label("FLASH %s" % self.flash.upper())
+        for m, b in zip(FLASH_MODES, self.b_flashes):
+            self.lit(b, m == self.flash)
+        self.lit(self.b_flash, self.flash != "off")
+        if not self.busy and not self.recording:
+            self.led(self.flash == "torch")
+
+    def on_timer(self, *_):
+        self.timer = TIMERS[(TIMERS.index(self.timer) + 1) % len(TIMERS)]
+        self.b_timer.set_label("Timer %s" % ("%d s" % self.timer
+                                             if self.timer else "off"))
+        self.lit(self.b_timer, bool(self.timer))
+
+    def on_mode(self, *_):
+        """Photos or videos: the shutter turns red for videos."""
+        if self.busy or self.recording or self.countdown:
+            return
+        self.video = not self.video
+        self.lit(self.b_mode, self.video)
+        ctx = self.b_shutter.get_style_context()
+        (ctx.add_class if self.video else ctx.remove_class)("video")
+        # Night lengthens a photo's exposure; a video has none to lengthen.
+        self.b_night.set_sensitive(not self.video)
+        self.outputs_changed()
+
+    # ── zoom ───────────────────────────────────────────────────────────
+    def set_zoom(self, z):
+        self.zoom = min(MAX_ZOOM, max(1.0, z))
+        self.apply_zoom()
+        self.show_zoom()
+
+    def show_zoom(self):
+        """The zoom on its menu's button; the preset that is on."""
+        for z, b in self.b_zooms:
+            self.lit(b, abs(z - self.zoom) < 0.05)
+        self.b_zoom.set_label("%g×" % round(self.zoom, 1))
+
+    def photo_region(self):
+        """The photo's part of the still frame, before its size scale."""
+        shape = self.out()["shape"]
+        ratio = RATIOS[shape]
+        w, h = self.still()
+        if shape == "16:9" and self.cam == 0 and not self.raw_mode():
+            w = w * VIEW_REGION_WIDTH
+            h = w * 9 / 16
+        return min(w, h * ratio), min(h, w / ratio)
+
+    def region(self):
+        """The part of the frame at the current size that the viewfinder's
+        shape shows: in the viewfinder, the largest part in the shape; in a
+        photo's frame, the same part of the scene."""
+        if self.size != self.view_size():
+            return self.photo_region()
+        ratio = RATIOS[self.out()["shape"]]
+        w, h = self.size
+        return min(w, h * ratio), min(h, w / ratio)
+
+    def apply_zoom(self):
+        """The crop for the frames at the current size: the shape's region,
+        a centred part 1/zoom of it wide and high, even sizes for the video
+        formats."""
+        if not self.pipeline:
+            return
+        w, h = self.size
+        rw, rh = self.region()
+        x = max(0, int((w - rw / self.zoom) / 4) * 2)
+        y = max(0, int((h - rh / self.zoom) / 4) * 2)
+        for side, v in (("left", x), ("right", x), ("top", y), ("bottom", y)):
+            self.crop.set_property(side, v)
+        self.cropped = (w - 2 * x, h - 2 * y)
+
+    def on_shape(self, *_):
+        self.cycle("shape", 0)
+
+    def on_res(self, *_):
+        self.cycle("size", 1)
+
+    def cycle(self, key, which):
+        """The next shape or resolution for this camera and mode, saved."""
+        if self.busy or self.recording:
+            return
+        options = self.choices()[which]
+        now = self.out()[key]
+        self.stored()[key] = options[(options.index(now) + 1) % len(options)]
+        self.save_settings()
+        self.outputs_changed()
+
+    def outputs_changed(self):
+        """Another sensor mode or stream size if the viewfinder's changed
+        (a restart), else only the crop."""
+        self.show_outputs()
+        if not self.pipeline or self.busy:
+            return
+        if self.raw_mode() != (self.raw_sink is not None):
+            self.restart()
+        elif self.view_size() != self.size:
+            self.resize(self.view_size())
+        else:
+            self.apply_zoom()
+
+    def show_outputs(self):
+        """4:3 and 12 MP, or 16:9 and 1080p: what will be saved."""
+        o = self.out()
+        self.b_shape.set_label(o["shape"])
+        if self.video:
+            self.b_res.set_label(o["size"])
+            return
+        pw, ph = (v * self.scale() for v in self.photo_region())
+        mp = pw * ph / 1e6
+        self.b_res.set_label(("%.0f MP" if mp >= 1.5 else "%.1f MP") % mp)
+
+    def on_wb(self, *_):
+        """Lock the colours as they are now, or let them follow the scene."""
+        self.set_wb("auto" if self.wb != "auto" else "lock")
+
+    def set_wb(self, wb):
+        """AUTO, LOCK (the temperature it shows now) or a temperature."""
+        if wb == "lock":
+            try:
+                ct = int(self.src.get_property("colour-temperature"))
+                if 2000 <= ct <= 10000:
+                    self.wb_lock_ct = ct
+            except (TypeError, ValueError, AttributeError):
+                pass
+        self.wb = wb
+        self.wb_locked = wb != "auto"
+        label = dict((v, l) for l, v in WB_CHOICES).get(wb, "AUTO")
+        self.b_wb.set_label("WB " + label)
+        self.lit(self.b_wb, wb != "auto")
+        if self.pipeline and not self.busy:
+            self.wb_controls()
+
+    def on_focus_mode(self, *_):
+        """Autofocus, or the lens where the slider puts it."""
+        if not self.manual:
+            # From where the autofocus left the lens (patch 0020 reports it).
+            try:
+                lens = float(self.src.get_property("lens-position"))
+            except (TypeError, ValueError, AttributeError):
+                lens = self.lens
+            self.lens = min(LENS_MAX, max(0.0, lens))
+            self.lens_scale.set_value(self.lens)
+        self.manual = not self.manual
+        self.b_focus.set_label("MF" if self.manual else "AF")
+        self.lit(self.b_focus, self.manual)
+        if self.manual:
+            self.dial_name = "focus"
+        self.update_dial()
+        if self.pipeline and not self.busy:
+            self.focus_controls()
+
+    def on_lens(self, scale):
+        """The lens follows the slider at a capped speed: jumps of the
+        voice coil clack, and could wear it (author, 2026-11-17)."""
+        self.lens = scale.get_value()
+        if self.lens_step is None:
+            self.lens_step = GLib.timeout_add(LENS_TICK_MS, self.step_lens)
+
+    def step_lens(self):
+        if not (self.manual and self.pipeline) or self.busy:
+            self.lens_step = None
+            return False
+        delta = self.lens - self.lens_at
+        if abs(delta) < 1e-3:
+            self.lens_step = None
+            return False
+        self.lens_at += max(-LENS_MAX_STEP, min(LENS_MAX_STEP, delta))
+        self.src.set_property("lens-position", self.lens_at)
+        return True
+
+    def on_win_touch(self, win, event):
+        """Two fingers: the zoom follows their distance from where they
+        started.  Touches are told apart by their sequence's address (the
+        Python wrapper differs from event to event)."""
+        seq = repr(event.get_event_sequence()).rsplit("0x", 1)[-1]
+        ok, x, y = event.get_root_coords()
+        t = event.type
+        if t in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.TOUCH_UPDATE):
+            self.touches[seq] = (x, y)
+        else:
+            self.touches.pop(seq, None)
+        if t == Gdk.EventType.TOUCH_BEGIN:
+            print("pinch: touch down, %d fingers" % len(self.touches), flush=True)
+        if len(self.touches) == 2:
+            (x1, y1), (x2, y2) = self.touches.values()
+            d = max(1.0, ((x1 - x2) ** 2 + (y1 - y2) ** 2) ** 0.5)
+            if self.pinch_from is None:
+                self.pinch_from = (self.zoom, d)
+            else:
+                z0, d0 = self.pinch_from
+                z = min(MAX_ZOOM, max(1.0, z0 * d / d0))
+                # Each change renegotiates the crop: not for every pixel.
+                if abs(z - self.zoom) > 0.03:
+                    self.set_zoom(z)
+        elif self.pinch_from is not None:
+            print("pinch: zoom %.2f" % self.zoom, flush=True)
+            self.pinch_from = None
+            self.pinched = time.monotonic()
+        return False
+
+    def on_iso(self, *_):
+        self.set_iso(ISOS[(ISOS.index(self.iso) + 1) % len(ISOS)])
+
+    def set_iso(self, iso):
+        self.iso = iso
+        self.b_iso.set_label("ISO %s" % (self.iso or "AUTO"))
+        self.lit(self.b_iso, bool(self.iso))
+        for i, b in zip(ISOS, self.b_isos):
+            self.lit(b, i == self.iso)
+        self.iso_menu.popdown()
+        if not self.busy:
+            self.apply_controls()
+        self.refresh_settings()
+
+    def on_night(self, *_):
+        self.set_night(NIGHT_MODES[(NIGHT_MODES.index(self.night) + 1)
+                                   % len(NIGHT_MODES)])
+
+    def night_label(self):
+        if self.night == "off":
+            return "NIGHT"
+        # Short where the full name made the tags' column wide (author).
+        return {"additive": "NIGHT ADDIT %dS" % self.additive_seconds,
+                "stack": "NIGHT STACK %d %s" % (
+                    self.stack_count, shutter_text(self.stack_shutter)),
+                "bulb-add": "BULB ADDIT",
+                "bulb-stack": "BULB STACK"}[self.night]
+
+    def set_night_option(self, attr, value):
+        setattr(self, attr, value)
+        self.b_night.set_label(self.night_label())
+        if self.night_menu.get_visible():
+            self.fill_night_menu()
+
+    def night_columns(self):
+        """Night's choices as columns: the modes, then the current mode's
+        own (additive's time; stack's frames, then their exposure), each
+        in a column of its own next to the last (author)."""
+        columns = [("NIGHT", [(NIGHT_LABELS[m], m == self.night,
+                               lambda m=m: self.set_night(m))
+                              for m in NIGHT_MODES])]
+        if self.night == "additive":
+            columns.append(("TIME", [("%d S" % t, t == self.additive_seconds,
+                                      lambda t=t: self.set_night_option("additive_seconds", t))
+                                     for t in ADDITIVE_SECONDS]))
+        elif self.night == "stack":
+            columns.append(("PHOTOS", [("%d" % c, c == self.stack_count,
+                                        lambda c=c: self.set_night_option("stack_count", c))
+                                       for c in STACK_COUNTS if c <= self.stack_max()]))
+            columns.append(("EACH", [(shutter_text(t), t == self.stack_shutter,
+                                      lambda t=t: self.set_night_option("stack_shutter", t))
+                                     for t in STACK_SHUTTERS]))
+        return columns
+
+    def night_group(self, pick):
+        """Night's columns, as tall as the longest a mode can have, so
+        nothing below moves; its mode's own columns grow to the right
+        (author).  PICK runs a choice's handler."""
+        rows = max(len(NIGHT_MODES), len(ADDITIVE_SECONDS),
+                   len(STACK_COUNTS), len(STACK_SHUTTERS))
+        return self.linked_group(self.night_columns(), rows, pick)
+
+    def linked_group(self, columns, rows, pick):
+        """COLUMNS (title, items) side by side, each ROWS high, a line
+        under the headings joining them when there are several (author)."""
+        group = Gtk.Box(spacing=0, valign=Gtk.Align.START)
+        linked = len(columns) > 1
+        for title, items in columns:
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            head = Gtk.Label(label=title, xalign=0)
+            ctx = head.get_style_context()
+            ctx.add_class("head")
+            ctx.add_class("linked" if linked else "plain")
+            col.pack_start(head, False, False, 0)
+            # The choices, with room kept for the longest column.
+            for n in range(rows):
+                if n < len(items):
+                    label, on, handler = items[n]
+                    b = self.tag(label, lambda _b, h=handler: pick(h))
+                    self.lit(b, on)
+                else:
+                    b = self.tag(" ", lambda _b: None)
+                    b.set_opacity(0)
+                    b.set_sensitive(False)
+                b.set_margin_end(12)
+                col.pack_start(b, False, False, 0)
+            group.pack_start(col, False, False, 0)
+        group.show_all()
+        return group
+
+    def fill_night_menu(self):
+        """The Night tag's menu: night_group()."""
+        box = self.night_menu.get_child()
+        for child in box.get_children():
+            box.remove(child)
+        box.pack_start(self.night_group(lambda h: h()), False, False, 0)
+        box.show_all()
+
+    def set_night(self, mode):
+        self.night = mode
+        self.b_night.set_label(self.night_label())
+        self.lit(self.b_night, mode != "off")
+        if self.night_menu.get_visible():
+            self.fill_night_menu()
+        self.refresh_settings()
+
+    def lit(self, button, on):
+        """A toggle that is on stands out (author: Night on and off looked
+        the same)."""
+        ctx = button.get_style_context()
+        (ctx.add_class if on else ctx.remove_class)("on")
+
+    def on_ev(self, *_):
+        """The EV slider shown or hidden."""
+        self.toggle_dial("ev")
+
+    def on_ev_scale(self, scale):
+        self.ev = round(scale.get_value() * 3) / 3
+        self.b_ev.set_label("EV " + ev_text(self.ev))
+        self.lit(self.b_ev, self.ev != 0)
+        if self.pipeline and not self.busy:
+            self.src.set_property("exposure-value", self.ev)
+
+    def on_win_press(self, win, event):
+        """A press on the window: a tap on the view, in its coordinates."""
+        got = win.translate_coordinates(self.view, int(event.x), int(event.y))
+        if not got:
+            return False
+        x, y = got
+        alloc = self.view.get_allocation()
+        if not (0 <= x < alloc.width and 0 <= y < alloc.height):
+            return False
+
+        class Tap:
+            pass
+        tap = Tap()
+        tap.x, tap.y, tap.type = x, y, event.type
+        return self.on_tap(self.view, tap)
+
+    def on_touch(self, widget, event):
+        print("tap: touch %s at %.0f %.0f" % (event.type, event.x, event.y),
+              flush=True)
+        if event.type == Gdk.EventType.TOUCH_BEGIN:
+            return self.on_tap(widget, event)
+        return False
+
+    def on_tap(self, widget, event):
+        """Focus where tapped: the point in the viewfinder, in frame
+        coordinates (undoing the rotation), then in pixel array
+        coordinates, as moWerk's camerabin patch maps it."""
+        print("tap: %s at %.0f %.0f, busy %s" % (event.type, event.x, event.y,
+                                                 self.busy), flush=True)
+        if self.settings_view.get_visible():
+            return False
+        if self.busy:
+            return False
+        # The picture inside the view, with bars around it in other shapes.
+        alloc = widget.get_allocation()
+        rw, rh = self.region()
+        aspect = rw / rh
+        if self.method() in ("clockwise", "counterclockwise"):
+            aspect = 1 / aspect
+        dw, dh = alloc.width, alloc.height
+        if dw / dh > aspect:
+            dw = dh * aspect
+        else:
+            dh = dw / aspect
+        x = (event.x - (alloc.width - dw) / 2) / dw
+        y = (event.y - (alloc.height - dh) / 2) / dh
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            return False
+        # A first finger may be the start of a pinch: focus only if no
+        # second one came within 250 ms.
+        GLib.timeout_add(250, self.focus_at, event.x, event.y, x, y)
+        return True
+
+    def focus_at(self, px, py, x, y):
+        """Focus and expose for (x, y), a fraction of the picture, drawn at
+        (PX, PY); in manual focus, exposure only."""
+        if self.busy or self.pinch_from is not None \
+           or time.monotonic() - self.pinched < 0.4:
+            return False
+        # The square first: a tap did nothing visible while the active
+        # area was unknown (author, 2026-11-02: no focus indicator).
+        self.mark = (px, py, (1.0, 0.8, 0.0))
+        self.marker.queue_draw()
+        x, y = TAP_BACK[self.method()](x, y)
+        # The picture is the centre of the frame: the shape's region, 1/zoom
+        # of it.
+        rw, rh = self.region()
+        sw, sh = self.size
+        x = 0.5 + (x - 0.5) * rw / self.zoom / sw
+        y = 0.5 + (y - 0.5) * rh / self.zoom / sh
+        # libcamerasrc may not publish the active area: the still size, a
+        # little short of the IMX582's 4000x3000 array, does for a window.
+        ax, ay, aw, ah = self.area or (0, 0) + self.still()
+        print("focus: area %s, tap %.2f %.2f" % (self.area, x, y), flush=True)
+        vw, vh = self.size
+        fw = max(vw, vh * aw / ah)
+        fh = fw * ah / aw
+        scale = aw / fw
+        half = 0.08 / self.zoom        # a window 16 % of the view wide
+        wx = ax + ((fw - vw) / 2 + max(0.0, x - half) * vw) * scale
+        wy = ay + ((fh - vh) / 2 + max(0.0, y - half) * vh) * scale
+        ww = 2 * half * vw * scale + (8 if self.toggle else 0)
+        wh = 2 * half * vh * scale
+        self.toggle = not self.toggle  # the same spot again restarts it
+        # A new window restarts the scan, and the exposure is measured
+        # there (spot metering on the focus window).  The window counts
+        # only with AfMeteringWindows.
+        self.src.set_property("af-metering", 1)
+        Gst.util_set_object_arg(
+            self.src, "af-windows",
+            "<<%d, %d, %d, %d>>" % (wx, wy, ww, wh))
+        self.src.set_property("ae-metering-mode", 1)            # spot
+        if self.manual:
+            GLib.timeout_add(800, self.clear_mark)
+            return False
+        self.af_polls = 0
+        GLib.timeout_add(150, self.poll_focus)
+        return False
+
+    def poll_focus(self):
+        """The marker's colour after libcamera's AfState (0 idle,
+        1 scanning, 2 focused, 3 failed; moWerk's patch exposes it)."""
+        if not self.mark or not self.pipeline:
+            return False
+        try:
+            state = int(self.src.get_property("af-state"))
+        except (TypeError, ValueError):
+            state = 0
+        self.af_polls += 1
+        x, y, _ = self.mark
+        colour = {2: (0.3, 0.9, 0.3), 3: (0.95, 0.3, 0.3)}.get(state, (1.0, 0.8, 0.0))
+        self.mark = (x, y, colour)
+        self.marker.queue_draw()
+        if state in (2, 3) or self.af_polls > 30:
+            GLib.timeout_add(1200, self.clear_mark)
+            return False
+        return True
+
+    def clear_mark(self):
+        self.mark = None
+        self.marker.queue_draw()
+        return False
+
+    def shutter_blink(self):
+        """The view dims and comes back in about 0.15 s when a photo's frame
+        is kept, so the photo is seen to be taken: not black or white, which
+        dazzle or vanish at night."""
+        self.blink = 0
+        self.marker.queue_draw()
+        self.marker.add_tick_callback(self.on_blink_tick)
+
+    def on_blink_tick(self, area, clock):
+        if self.blink is None:
+            return False
+        self.blink += 1
+        area.queue_draw()
+        if self.blink < BLINK_FRAMES:
+            return True
+        self.blink = None
+        return False
+
+    def on_draw_marker(self, area, cr):
+        if self.blink is not None:
+            cr.set_source_rgba(0, 0, 0, 0.6 * (1 - self.blink / BLINK_FRAMES))
+            cr.paint()
+        self.draw_aids(area, cr)
+        if not self.mark:
+            return False
+        x, y, (r, g, b) = self.mark
+        side = min(area.get_allocated_width(), area.get_allocated_height()) * 0.16
+        cr.set_source_rgb(r, g, b)
+        cr.set_line_width(3)
+        cr.rectangle(x - side / 2, y - side / 2, side, side)
+        cr.stroke()
+        return False
+
+    # ── photos ─────────────────────────────────────────────────────────
+    def on_signal(self):
+        if self.awake:
+            self.on_shutter()
+        return True
+
+    def on_shutter(self, *_):
+        """A photo, or a video started or stopped; after the timer, if set.
+        The shutter during the countdown cancels it."""
+        if self.countdown:
+            GLib.source_remove(self.countdown[1])
+            self.countdown = None
+            self.say("")
+            return
+        if self.bulb:
+            self.bulb["stop"] = True       # the second press ends it
+            return
+        if self.recording:
+            self.stop_recording()
+            return
+        if self.busy or not self.pipeline:
+            return
+        if self.timer:
+            self.countdown = (self.timer, GLib.timeout_add_seconds(1, self.tick))
+            self.say("%d" % self.timer)
+            return
+        self.shoot()
+
+    def tick(self):
+        left = self.countdown[0] - 1
+        if left > 0:
+            self.countdown = (left, self.countdown[1])
+            self.say("%d" % left)
+            return True
+        self.countdown = None
+        self.say("")
+        self.shoot()
+        return False
+
+    def shoot(self):
+        if self.video:
+            self.start_recording()
+            return
+        if self.night in ("additive", "bulb-add", "bulb-stack") \
+           and self.raw_sink is not None:
+            self.bulb_start()
+            return
+        self.busy = True
+        self.b_shutter.set_sensitive(False)
+        self.say("Taking a photo")
+        self.t0 = time.monotonic()
+        self.fired = self.flash == "on" or (self.flash == "auto" and self.dark())
+        if self.fired:
+            # A pre-flash, without blocking the window: the exposure then
+            # settles on the lit scene before it is carried over.
+            self.led(True)
+            GLib.timeout_add(600, self.to_still)
+        else:
+            self.to_still()
+
+    def dark(self):
+        """For the automatic flash: the viewfinder's exposure is near its
+        longest and its gain high."""
+        cur = self.current()
+        return bool(cur) and cur[0] >= AUTO_FLASH_EXPOSURE \
+            and cur[1] >= AUTO_FLASH_GAIN
+
+    # ── videos ─────────────────────────────────────────────────────────
+    def start_recording(self):
+        """A recording branch on the running viewfinder's tee, its
+        timestamps from 0; the LED on for Flash on or torch."""
+        os.makedirs(VIDEOS, exist_ok=True)
+        path = os.path.join(VIDEOS, time.strftime("VID_%Y%m%d_%H%M%S.mp4"))
+        self.rec = self.recording_branch(path)
+        self.rec_closed.clear()
+        # The file is whole once the end of stream reaches the file sink.
+        self.rec.get_by_name("file").get_static_pad("sink").add_probe(
+            Gst.PadProbeType.EVENT_DOWNSTREAM, self.on_rec_event)
+        self.pipeline.add(self.rec)
+        clock = self.pipeline.get_clock()
+        now = clock.get_time() - self.pipeline.get_base_time() if clock else 0
+        sink = self.rec.get_static_pad("sink")
+        sink.set_offset(-now)
+        self.rec.get_by_name("mic").get_static_pad("src").set_offset(-now)
+        # Playing before it is linked: a frame pushed into a stopped branch
+        # came back as flushing, and libcamerasrc stopped for good.
+        self.rec.sync_state_with_parent()
+        self.rec_pad = self.tee.request_pad_simple("src_%u")
+        self.rec_pad.link(sink)
+        self.led(self.flash in ("on", "torch"))
+        self.recording = (path, time.monotonic(),
+                          GLib.timeout_add(500, self.show_recording))
+        self.b_shutter.get_style_context().add_class("recording")
+        self.show_recording()
+        print("video: recording %s" % path, flush=True)
+
+    def on_rec_event(self, pad, info):
+        if info.get_event().type == Gst.EventType.EOS:
+            self.rec_closed.set()
+            GLib.idle_add(self.recorded)
+        return Gst.PadProbeReturn.OK
+
+    def show_recording(self):
+        if not self.recording:
+            return False
+        secs = int(time.monotonic() - self.recording[1])
+        self.say("● %d:%02d" % (secs // 60, secs % 60))
+        return True
+
+    def close_branch(self):
+        """The branch off the tee, then the end of stream after the encoder
+        and after the microphone's encoder: the frames still in the video
+        encoder are lost, but it never drains (recording_branch)."""
+        pad, sink = self.rec_pad, self.rec.get_static_pad("sink")
+        self.rec_pad = None
+        if pad:
+            def unlink(tpad, info):
+                tpad.unlink(sink)
+                self.tee.release_request_pad(tpad)
+                return Gst.PadProbeReturn.REMOVE
+            pad.add_probe(Gst.PadProbeType.IDLE, unlink)
+        for name in ("parse", "aq"):
+            self.rec.get_by_name(name).get_static_pad("sink").send_event(
+                Gst.Event.new_eos())
+
+    def stop_recording(self):
+        """The file is closed when the end of stream reaches the file sink
+        (on_rec_event), or given up on after 3 s."""
+        if not self.recording or self.busy:
+            return
+        self.busy = True
+        self.b_shutter.set_sensitive(False)
+        self.say("Saving the video")
+        self.close_branch()
+        self.rec_timer = GLib.timeout_add_seconds(3, self.timed_out)
+
+    def timed_out(self):
+        self.rec_timer = None
+        return self.recorded()
+
+    def recorded(self):
+        """The video is closed: the branch goes, the viewfinder runs on."""
+        if not self.recording:
+            return False
+        path, _, timer = self.recording
+        GLib.source_remove(timer)
+        if self.rec_timer:
+            GLib.source_remove(self.rec_timer)
+            self.rec_timer = None
+        self.recording = None
+        self.b_shutter.get_style_context().remove_class("recording")
+        if self.rec:
+            if self.rec_pad:
+                self.close_branch()
+            self.rec.set_state(Gst.State.NULL)
+            self.pipeline.remove(self.rec)
+            self.rec = None
+        self.led(self.flash == "torch")
+        self.busy = False
+        self.b_shutter.set_sensitive(True)
+        if os.path.exists(path):
+            print("video: saved %s (%s)" % (path, "closed" if self.rec_closed.is_set()
+                                           else "not closed in 3 s"), flush=True)
+            self.last_photo = path
+            self.b_last.set_label("Last video")
+            self.b_last.show()
+            self.say("Saved", 2)
+        return False
+
+    def to_still(self):
+        if self.raw_sink is not None:
+            return self.take_raw()
+        self.shooting = True
+        self.resize(self.still(), self.current())
+        held, front, portrait = self.held(), self.cam != 0, self.method()
+        threading.Thread(target=self.capture, args=(held, front, portrait),
+                         daemon=True).start()
+        return False
+
+    def still(self):
+        if self.cam != 0:
+            return STILL_FRONT
+        return STILL_48 if self.out()["size"] == "full" else STILL
+
+    def since(self):
+        return "%.2f s" % (time.monotonic() - self.t0)
+
+    def capture(self, held, front, portrait):
+        """Frames at 12 MP, then the viewfinder back at once, and the photo
+        turned and written meanwhile (author: saving should be snappier)."""
+        sample, got = None, 0
+        # The photo's frames as the crop leaves them (the shape, the zoom):
+        # compared with the uncropped size, a 16:9 48 MP frame (7680x4320)
+        # was never taken (2026-11-17).
+        want = self.cropped
+        # A 48 MP frame comes later: the first 4.6 s after the switch
+        # headless (STILL_48), and once none within 15 s in the app.
+        wait = 30 if self.still() == STILL_48 else 5
+        deadline = time.monotonic() + wait
+        while got < SETTLE_FRAMES + 1 and time.monotonic() < deadline:
+            s = self.snap.try_pull_sample(wait * Gst.SECOND)
+            if not s:
+                break
+            # The appsink may still hold a viewfinder frame.
+            c = s.get_caps().get_structure(0)
+            if (c.get_value("width"), c.get_value("height")) == want:
+                sample, got = s, got + 1
+            # Not held while waiting for the next: 48 MP has two buffers
+            # (libcamera patch 0025), and libcamera stopped with one here.
+            s = None
+        if sample:
+            caps = sample.get_caps().get_structure(0)
+            print("capture: %d frames, last %dx%d" % (
+                got, caps.get_value("width"), caps.get_value("height")),
+                flush=True)
+        else:
+            print("capture: no frame at %dx%d" % self.still(), flush=True)
+        pix, error = None, None
+        if sample:
+            try:
+                pix = self.frame(sample)
+            except Exception as e:      # shown, not fatal
+                error = e
+        print("capture: frame at %s" % self.since(), flush=True)
+        GLib.idle_add(self.resume, pix is not None)
+        path = None
+        if pix:
+            try:
+                path = self.write(pix, held, front, portrait)
+            except Exception as e:
+                error = e
+        GLib.idle_add(self.saved, path, error, sample is not None)
+
+    def take_raw(self):
+        """The photo from the newest raw frame; the viewfinder runs on.
+        Night first sets its longer exposure (apply_controls)."""
+        held, method = self.held(), self.method()
+        want = None
+        # Night stack: how long to hold still, counted down until the
+        # burst's frames are kept (raw_taken).
+        cur = self.current()
+        exposure = (cur[0] if cur else 66000) / 1e6
+        if self.night == "stack":
+            if self.stack_shutter:
+                # The chosen exposure for each frame; wait for frames at it.
+                exposure = self.stack_shutter / 1e6
+                want = self.stack_shutter
+                self.src.set_property("exposure-time-mode", 1)
+                self.src.set_property("exposure-time", self.stack_shutter)
+            elif self.shutter:
+                exposure = self.shutter / 1e6
+            self.hold_still(self.stack_count * max(exposure, 1 / 15) + 0.1)
+        threading.Thread(target=self.raw_capture, args=(held, method, want),
+                         daemon=True).start()
+        return False
+
+    def hold_still(self, seconds):
+        """Shows "Hold still" and the seconds left, until raw_taken ends it."""
+        self.hold_until = time.monotonic() + seconds
+
+        def tick():
+            if self.hold_until is None:
+                return False
+            left = max(0.0, self.hold_until - time.monotonic())
+            self.say("Hold still %.1f s" % left)
+            return True
+        tick()
+        GLib.timeout_add(100, tick)
+
+    def raw_capture(self, held, method, want):
+        """The newest raw frame (with Night, the first one at its exposure,
+        within 4 s), its metadata, a file; then the developer, while the
+        shutter is free again."""
+        sample, deadline = None, time.monotonic() + 4
+        while time.monotonic() < deadline:
+            sample = self.raw_sink.try_pull_sample(2 * Gst.SECOND)
+            if not sample or not want:
+                break
+            exp = self.src.get_property("exposure-time")
+            if exp and abs(exp - want) < want * 0.1:
+                break
+        if not sample:
+            print("capture: no raw frame", flush=True)
+            GLib.idle_add(self.raw_taken, None, None)
+            return
+        try:
+            meta = self.raw_meta(sample)
+        except ValueError as e:
+            print("capture: %s" % e, flush=True)
+            GLib.idle_add(self.raw_taken, None, None)
+            return
+        print("capture: raw frame at %s, %s" % (self.since(), meta["order"]), flush=True)
+        files = []
+        # Night stack: this frame and the next ones, each saved as it comes.
+        count = min(self.stack_count, self.stack_max()) if self.night == "stack" else 1
+        base = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                            "pro1x-camera-%d" % threading.get_ident())
+        while sample and len(files) < count:
+            name = "%s-%d.raw" % (base, len(files))
+            buf = sample.get_buffer()
+            ok, mapping = buf.map(Gst.MapFlags.READ)
+            try:
+                with open(name, "wb") as f:
+                    f.write(mapping.data)
+                meta["stride"] = mapping.size // meta["height"]
+            finally:
+                buf.unmap(mapping)
+            files.append(name)
+            del buf
+            sample = (self.raw_sink.try_pull_sample(Gst.SECOND)
+                      if len(files) < count else None)
+        sample = None
+        raw = ",".join(files)
+        path = self.photo_path()
+        GLib.idle_add(self.raw_taken, path, meta)
+        error = None
+        try:
+            if self.fmt != "jpg":
+                dng = path[:-4] + ".dng"
+                self.write_dng(files[0], dng, meta, held, method)
+                print("capture: saved %s at %s" % (dng, self.since()), flush=True)
+            if self.fmt == "raw":
+                self.reserved.discard(path)
+                path = dng
+            else:
+                self.develop(raw, path, meta, held, method)
+                print("capture: saved %s at %s" % (path, self.since()), flush=True)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            error, path = e, None
+        finally:
+            for name in files:
+                try:
+                    os.remove(name)
+                except OSError:
+                    pass
+        GLib.idle_add(self.raw_saved, path, error)
+
+    def raw_meta(self, sample):
+        """What the developer needs: the frame's Bayer order and size, and
+        the white balance, colour matrix, gamma and contrast libcamera gave
+        it (the viewfinder's)."""
+        c = sample.get_caps().get_structure(0)
+        fmt = c.get_string("format") or ""
+        if not re.fullmatch(r"[rgb]{4}10p", fmt):
+            raise ValueError("raw format %s" % fmt)
+
+        def array(name, default):
+            try:
+                ok, arr = Gst.util_get_object_array(self.src, name)
+                vals = [float(arr.get_nth(i)) for i in range(arr.n_values)] if ok else []
+            except (TypeError, ValueError):
+                vals = []
+            return vals if len(vals) == len(default) else default
+        gains = array("colour-gains", [1.0, 1.0])
+        ccm = array("colour-correction-matrix", [1, 0, 0, 0, 1, 0, 0, 0, 1])
+        try:
+            gamma = float(self.src.get_property("gamma")) or 2.2
+            contrast = float(self.src.get_property("contrast"))
+        except (TypeError, ValueError):
+            gamma, contrast = 2.2, 1.0
+        # The part of EV the exposure could not give (libcamera patch 0035).
+        try:
+            digital = float(self.src.get_property("digital-gain")) or 1.0
+        except (TypeError, ValueError):
+            digital = 1.0
+        return {"order": fmt[:4].upper(), "width": c.get_value("width"),
+                "height": c.get_value("height"), "gains": gains, "ccm": ccm,
+                "digital": digital,
+                "gamma": 1 / gamma,
+                # The software ISP's contrast exponent (ipa simple adjust).
+                "contrast": math.tan(min(max(contrast * math.pi / 4, 0.0),
+                                         math.pi / 2 - 0.00001))}
+
+    def develop(self, raw, path, meta, held, method):
+        """pro1x-develop: the photo's part of the frame (its shape, the
+        zoom), turned as write() turns frames, in JPEG."""
+        rw, rh = meta["width"], meta["height"]
+        w, h = self.photo_region()
+        w, h = int(w / self.zoom) // 2 * 2, int(h / self.zoom) // 2 * 2
+        x, y = (rw - w) // 4 * 2, (rh - h) // 4 * 2
+        r, b = meta["gains"]
+        # EV as the viewfinder shows it: what the exposure could not give,
+        # as a gain on every channel (libcamera patch 0035).
+        k = meta.get("digital", 1.0)
+        args = [DEVELOP, raw, path, rw, rh, meta["stride"], meta["order"],
+                BLACK_LEVEL, r * k, k, b * k] + meta["ccm"] + [
+                meta["gamma"], meta["contrast"], x, y, w, h,
+                self.turn(held, method), 2 if self.scale() < 1 else 1,
+                jpeg_quality()]
+        if self.cam == 0 and os.access(SHADING, os.R_OK):
+            args.append(SHADING)
+        if raw.startswith("-"):
+            return [str(a) for a in args]
+        env = self.develop_env()
+        if method in MIRRORED:
+            env["PRO1X_MIRROR"] = "1"
+        subprocess.run([str(a) for a in args], check=True, timeout=60,
+                       stdout=subprocess.DEVNULL, env=env)
+
+    def write_dng(self, raw, path, meta, held, method):
+        """pro1x-dng: the whole raw frame, its white balance and colours as
+        the viewfinder had them, turned by the orientation tag."""
+        r, b = meta["gains"]
+        turn = int(self.turn(held, method)) % 360
+        args = [DNG, raw, path, meta["width"], meta["height"], meta["stride"],
+                meta["order"], round(BLACK_LEVEL * 1023), 1023, r, b] + \
+            meta["ccm"] + [(TIFF_MIRRORED if method in MIRRORED else
+                            TIFF_ORIENTATION).get(turn, 1),
+                           "IMX582" if self.cam == 0 else "S5K4H7"]
+        subprocess.run([str(a) for a in args], check=True, timeout=60,
+                       stdout=subprocess.DEVNULL)
+
+    def develop_env(self):
+        """Contrast and clarity for pro1x-develop."""
+        # Contrast comes with the frame (look_controls()), not on top of it.
+        return dict(os.environ, PRO1X_CONTRAST="1",
+                    PRO1X_CLARITY=str(self.clarity),
+                    PRO1X_VIBRANCE=str(self.vibrance))
+
+    def bulb_start(self):
+        """Night bulb or smooth: every raw frame from now to the next press
+        of the shutter, streamed to pro1x-develop, which adds or averages
+        them."""
+        held, method = self.held(), self.method()
+        # Additive: a fixed time, no second press.
+        self.bulb = {"stop": False, "t0": time.monotonic(),
+                     "limit": self.additive_seconds if self.night == "additive"
+                     else BULB_SECONDS,
+                     "preview": os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                                             "pro1x-bulb-preview.jpg"),
+                     "shown": 0}
+        self.b_shutter.set_sensitive(True)
+        self.b_shutter.get_style_context().add_class("recording")
+
+        def tick():
+            if not self.bulb:
+                return False
+            t = time.monotonic() - self.bulb["t0"]
+            if self.night == "additive":
+                self.say("Hold still %.1f s" % max(0.0, self.additive_seconds - t))
+            else:
+                self.say("%s %.1f s, press to stop" % (NIGHT_LABELS[self.night], t))
+            self.show_preview()
+            return True
+        tick()
+        GLib.timeout_add(100, tick)
+        threading.Thread(target=self.bulb_run, args=(held, method),
+                         daemon=True).start()
+
+    def bulb_run(self, held, method):
+        run = self.bulb
+        sample = self.raw_sink.try_pull_sample(2 * Gst.SECOND)
+        meta = None
+        if sample:
+            try:
+                meta = self.raw_meta(sample)
+            except ValueError as e:
+                print("bulb: %s" % e, flush=True)
+        if not meta:
+            GLib.idle_add(self.bulb_done, None, None)
+            return
+        buf = sample.get_buffer()
+        meta["stride"] = buf.get_size() // meta["height"]
+        path = self.photo_path()
+        args = self.develop("-mean" if self.night == "bulb-stack" else "-sum",
+                            path, meta, held, method)
+        env = self.develop_env()
+        if method in MIRRORED:
+            env["PRO1X_MIRROR"] = "1"
+        if self.night != "additive":
+            # The frame so far, for the viewfinder (show_preview), turned
+            # as the view turns.
+            env.update(PRO1X_PREVIEW=run["preview"],
+                       PRO1X_PREVIEW_EVERY=str(PREVIEW_EVERY),
+                       PRO1X_PREVIEW_TURN=str(self.turn("undefined", method)))
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, env=env)
+        frames = 0
+        try:
+            while sample and not run["stop"] and \
+                  time.monotonic() - run["t0"] < run["limit"]:
+                buf = sample.get_buffer()
+                ok, mapping = buf.map(Gst.MapFlags.READ)
+                try:
+                    proc.stdin.write(mapping.data)
+                finally:
+                    buf.unmap(mapping)
+                frames += 1
+                del buf
+                sample = self.raw_sink.try_pull_sample(Gst.SECOND)
+            sample = None
+            proc.stdin.close()
+            GLib.idle_add(self.bulb_kept, frames)
+            proc.wait(timeout=120)
+            error = None if proc.returncode == 0 else \
+                "pro1x-develop failed (%d)" % proc.returncode
+        except (OSError, subprocess.SubprocessError) as e:
+            error = e
+        print("bulb: %d frames, %s" % (frames, error or path), flush=True)
+        GLib.idle_add(self.bulb_done, None if error else path, error)
+
+    def show_preview(self):
+        """The bulb's latest preview over the view, fitted to the picture."""
+        run = self.bulb
+        try:
+            mtime = os.stat(run["preview"]).st_mtime
+        except OSError:
+            return
+        if mtime == run["shown"]:
+            return
+        run["shown"] = mtime
+        x, y, w, h = self.picture_rect(self.marker)
+        try:
+            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(run["preview"],
+                                                          int(w), int(h), True)
+        except GLib.Error:
+            return
+        self.preview_img.set_from_pixbuf(pix)
+        self.preview_img.show()
+
+    def bulb_kept(self, frames):
+        """The frames are in: the view and the shutter are free again."""
+        if self.bulb:
+            try:
+                os.remove(self.bulb["preview"])
+            except OSError:
+                pass
+        self.preview_img.hide()
+        self.bulb = None
+        self.b_shutter.get_style_context().remove_class("recording")
+        self.busy = False
+        self.b_shutter.set_sensitive(True)
+        self.shutter_blink()
+        self.say("Saving %d frames" % frames)
+        return False
+
+    def bulb_done(self, path, error):
+        if self.bulb:
+            self.bulb_kept(0)
+        return self.raw_saved(path, error)
+
+    def photo_path(self):
+        """IMG_date_time.jpg, or with _2, _3 when one is already there or
+        being written (photos less than a second apart)."""
+        os.makedirs(PHOTOS, exist_ok=True)
+        base = os.path.join(PHOTOS, time.strftime("IMG_%Y%m%d_%H%M%S"))
+        path, n = base + ".jpg", 1
+        while path in self.reserved or os.path.exists(path):
+            n += 1
+            path = "%s_%d.jpg" % (base, n)
+        self.reserved.add(path)
+        return path
+
+    def raw_taken(self, path, meta):
+        """The frame is kept: the shutter is free, Night's exposure and the
+        flash end."""
+        if self.fired:
+            self.led(False)
+        self.hold_until = None
+        if self.night == "stack" and self.stack_shutter:
+            self.apply_controls()       # the viewfinder's own exposure again
+        self.busy = False
+        self.b_shutter.set_sensitive(True)
+        if path:
+            self.shutter_blink()
+        self.say("Saving" if path else "No frame from the camera", 0 if path else 4)
+        return False
+
+    def raw_saved(self, path, error):
+        if path:
+            self.reserved.discard(path)
+            self.last_photo = path
+            self.b_last.set_label("Last photo")
+            self.b_last.show()
+            self.say("Saved", 2)
+        elif error:
+            print("capture: not saved: %s" % error, flush=True)
+            self.say("Not saved: %s" % error, 4)
+        return False
+
+    def resume(self, taken):
+        if self.fired:
+            self.led(False)
+        if taken:
+            self.shutter_blink()
+        self.shooting = False
+        self.resize(self.view_size())
+        self.say("Saving")
+        return False
+
+    def saved(self, path, error, had_frame):
+        self.busy = False
+        self.b_shutter.set_sensitive(True)
+        if path:
+            print("capture: saved at %s" % self.since(), flush=True)
+            self.last_photo = path
+            self.b_last.set_label("Last photo")
+            self.b_last.show()
+            self.say("Saved", 2)
+        elif error:
+            print("capture: not saved: %s" % error, flush=True)
+            self.say("Not saved: %s" % error, 4)
+        elif not had_frame:
+            self.say("No frame from the camera", 4)
+        return False
+
+    def frame(self, sample):
+        """The 12 MP frame as a pixbuf of its own (before the pipeline
+        lets the buffer go)."""
+        info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+        buf = sample.get_buffer()
+        ok, mapping = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            raise RuntimeError("cannot read the frame")
+        try:
+            # GLib.Bytes holds its own copy of the data.  libcamera's RGBA
+            # (or RGBx) keeps its fourth byte; the JPEG drops it.
+            alpha = info.stride[0] >= 4 * info.width
+            pix = GdkPixbuf.Pixbuf.new_from_bytes(
+                GLib.Bytes.new(mapping.data), GdkPixbuf.Colorspace.RGB,
+                alpha, 8, info.width, info.height, info.stride[0])
+        finally:
+            buf.unmap(mapping)
+        return pix
+
+    def write(self, pix, held, front, method):
+        """Turned as the viewfinder, without its mirror (a photo is not a
+        mirror image), then as the phone was held; a JPEG.  (The
+        2026-11-01 finding that photos needed the opposite turn came from a
+        viewfinder that was itself upside down in portrait, unnoticed.)"""
+        # Both turns in one: a 12 MP turn takes seconds (7.7 s to save with
+        # two, 3.2 s with none; 2026-11-16).
+        degrees = self.turn(held, method)
+        if degrees:
+            pix = pix.rotate_simple(GdkPixbuf.PixbufRotation(degrees))
+        if method in MIRRORED:
+            pix = pix.flip(True)
+        scale = self.scale()
+        if scale != 1.0:
+            pix = pix.scale_simple(int(pix.get_width() * scale),
+                                   int(pix.get_height() * scale),
+                                   GdkPixbuf.InterpType.BILINEAR)
+        os.makedirs(PHOTOS, exist_ok=True)
+        path = os.path.join(PHOTOS, time.strftime("IMG_%Y%m%d_%H%M%S.jpg"))
+        pix.savev(path, "jpeg", ["quality"], [str(jpeg_quality())])
+        print("capture: saved %s" % path, flush=True)
+        return path
+
+    @staticmethod
+    def turn(held, method):
+        """Degrees counterclockwise: as the viewfinder turns the frames,
+        then as held, when the display stayed portrait (the keyboard
+        closed).  right-up is the keyboard landscape here (sway-autorotate's
+        naming, swapped from Phosh's).  right-up needs the counterclockwise
+        turn: the clockwise one gave an upside down photo, held as one taken
+        right in the keyboard landscape (author, 2026-11-16)."""
+        degrees = {"counterclockwise": 90, "clockwise": 270, "rotate-180": 180}.get(
+            method, MIRRORED.get(method, 0))
+        portrait = method in ("counterclockwise", "clockwise", "upper-right-diagonal",
+                              "upper-left-diagonal")
+        turn = {"right-up": 90, "left-up": 270, "bottom-up": 180}.get(held)
+        print("capture: held %s" % held, flush=True)
+        if portrait and turn is not None:
+            degrees += turn
+        return degrees % 360
+
+    def led(self, on):
+        try:
+            level = "0"
+            if on:
+                with open(os.path.join(FLASH_LED, "max_brightness")) as f:
+                    level = f.read().strip()
+            with open(os.path.join(FLASH_LED, "brightness"), "w") as f:
+                f.write(level)
+        except OSError as e:
+            print("flash: %s" % e, flush=True)
+
+    def on_last(self, *_):
+        """The last photo or video in mpv (as the original did for videos;
+        photos too, so nothing depends on the desktop), or the command in
+        PRO1X_CAMERA_VIEWER, the file's path appended."""
+        if not self.last_photo:
+            return
+        # Over the lock screen no other app may open.
+        if os.path.exists(self.locked_flag()):
+            return
+        viewer = os.environ.get("PRO1X_CAMERA_VIEWER", "").split()
+        if not viewer:
+            viewer = ["mpv", "--force-window", "--keep-open=yes",
+                      "--image-display-duration=inf", "--"]
+        try:
+            subprocess.Popen(viewer + [self.last_photo],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            Gtk.show_uri_on_window(self.win, "file://" + self.last_photo,
+                                   Gdk.CURRENT_TIME)
+
+if __name__ == "__main__":
+    # The Wayland app_id GTK 3 gives (the desktop entry's name).
+    GLib.set_prgname("org.pro1x.Camera")
+    Camera().run(None)

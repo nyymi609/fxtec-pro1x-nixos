@@ -1,0 +1,3294 @@
+Pro1X: soft IPA algorithms in the style of the rkisp1/rkisp2 IPA
+
+- Otp: the camera module's factory calibration from its EEPROM (lens shading
+  grid, white balance reference, lens codes at infinity and macro);
+- Lsc: the shading grid mapped onto the sensor mode, luminance strength
+  falling with gain, colour shading always in full;
+- Agc: libipa AgcMeanLuminance on the zones (metering modes incl. spot on
+  the focus window, constraint and exposure modes, EV, manual time/gain,
+  flicker periods, frame duration through VBLANK, digital gain, lux),
+  held while the autofocus searches, kept over a camera restart;
+- Awb: grey search along the colour temperature curve moved through the
+  module's reference, priors by lux, transverse offset, AwbMode ranges,
+  manual gains or temperature, lock;
+- Ccm: interpolated by colour temperature, desaturated at high gain;
+- Af: lens positions in dioptres from the calibration, windowed contrast
+  measure, coarse scan with early stop, log-parabola peak fit with a check,
+  continuous mode with scene change detection and a local climb, AfWindows,
+  AfRange, AfSpeed, AfPause, LensPosition, moves split to avoid ringing.
+
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+new file mode 100644
+index 0000000..e2c9b0f
+--- /dev/null
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -0,0 +1,807 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detection autofocus for the software ISP
++ *
++ * The lens: positions are dioptres (1 / distance in metres, 0 at infinity),
++ * mapped linearly to the voice coil's codes through the module's factory
++ * calibration (Otp: the codes focused at infinity and at macroDioptres), or
++ * the whole code range without one. LensPosition takes and reports dioptres,
++ * AfRange picks the part of the range searched.
++ *
++ * The measure: green differences (two frequency bands) over the focus window,
++ * divided by the window's brightness squared so that the exposure does not
++ * matter, from the zone statistics. The window is the centre, or the first of
++ * AfWindows (AfMeteringWindows, in pixel array coordinates), which spot
++ * metering also uses.
++ *
++ * The search: a coarse scan over the range in coarseStep dioptre steps that
++ * stops once past a clear peak, then the peak fitted with a parabola through
++ * the logarithm of the three best scores (a Gaussian through the scores), the
++ * lens moved there and the result checked. A measurement is taken only once
++ * the lens has settled: settleFrames frames after a move. The statistics come
++ * before debayering, so the lens moves a few milliseconds after the frame it
++ * was decided on, and two frames later the window's rows were exposed after
++ * it settled, whatever the exposure time. A search waits for the exposure to
++ * settle first: scores of frames of different brightness don't compare.
++ *
++ * Continuous focus (AfModeContinuous) watches the focused scene: when the
++ * sharpness or brightness of the window changes beyond maxChange or
++ * luminanceChange for changeFrames measurements, it waits for the picture to
++ * be steady again (the phone has stopped moving), then climbs from where the
++ * lens is towards better sharpness in climbStep steps, and scans the whole
++ * range only when that finds no slope. AfPause holds it.
++ *
++ * Lens moves of more than maxMove codes are split over frames: the voice coil
++ * rings and clicks on large jumps.
++ *
++ *   - Af:
++ *       macroDioptres: 10.0
++ *       rangeMargin: 0.5
++ *       coarseStep: 1.0
++ *       climbStep: 0.6
++ *       settleFrames: 2
++ *       maxChange: 0.3
++ */
++
++#include "af.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <libcamera/base/log.h>
++
++#include <libcamera/control_ids.h>
++
++#include "../zones.h"
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(IPASoftAf)
++
++namespace ipa::soft::algorithms {
++
++namespace {
++
++/* The coarse scan stops after this many steps below this share of the peak. */
++constexpr double kPastPeak = 0.75;
++constexpr unsigned int kPastPeakSteps = 2;
++/* A climb continues while a step improves by this much. */
++constexpr double kClimbGain = 1.03;
++/* The fitted peak is kept if it measures at least this share of the best. */
++constexpr double kVerifyShare = 0.92;
++/* Measurements averaged for the reference once focused. */
++constexpr unsigned int kRefSamples = 2;
++/* A score below this is no picture at all (black, covered). */
++constexpr double kNoSignal = 1e-6;
++/*
++ * Below this window brightness (0..1 above black) the noise dominates the
++ * differences and the score means nothing.
++ */
++constexpr double kMinLuminance = 0.008;
++/* A search waits at most this many frames for the exposure to settle. */
++constexpr unsigned int kMaxExposureWait = 20;
++
++} /* namespace */
++
++int Af::init(IPAContext &context, const ValueNode &tuningData)
++{
++	macroDioptres_ = std::clamp(tuningData["macroDioptres"].get<double>(10.0), 1.0, 50.0);
++	rangeMargin_ = std::clamp(tuningData["rangeMargin"].get<double>(0.5), 0.0, 5.0);
++	normalNear_ = std::clamp(tuningData["normalNear"].get<double>(8.0), 1.0, 50.0);
++	macroFar_ = std::clamp(tuningData["macroFar"].get<double>(3.0), 0.0, 50.0);
++	coarseStep_ = std::clamp(tuningData["coarseStep"].get<double>(1.0), 0.1, 5.0);
++	climbStep_ = std::clamp(tuningData["climbStep"].get<double>(0.6), 0.1, 5.0);
++	settleFrames_ = std::clamp(tuningData["settleFrames"].get<uint32_t>(2), 1u, 10u);
++	maxChange_ = std::clamp(tuningData["maxChange"].get<double>(0.3), 0.05, 0.9);
++	luminanceChange_ = std::clamp(tuningData["luminanceChange"].get<double>(0.25), 0.05, 0.9);
++	changeFrames_ = std::clamp(tuningData["changeFrames"].get<uint32_t>(3), 1u, 30u);
++	stableChange_ = std::clamp(tuningData["stableChange"].get<double>(0.08), 0.01, 0.5);
++	minContrast_ = std::clamp(tuningData["minContrast"].get<double>(1.12), 1.0, 3.0);
++	minScore_ = std::max(tuningData["minScore"].get<double>(0.0), 0.0);
++	maxMove_ = std::clamp(tuningData["maxMove"].get<int32_t>(128), 8, 4096);
++	hyperfocal_ = std::clamp(tuningData["hyperfocal"].get<double>(0.7), 0.0, 10.0);
++	sharpDWeight_ = std::clamp(tuningData["sharpDWeight"].get<double>(0.5), 0.0, 4.0);
++
++	namespace c = libcamera::controls;
++	context.ctrlMap[&c::AfMode] =
++		ControlInfo({ { ControlValue(c::AfModeManual), ControlValue(c::AfModeAuto),
++				ControlValue(c::AfModeContinuous) } },
++			    ControlValue(c::AfModeContinuous));
++	context.ctrlMap[&c::AfRange] =
++		ControlInfo({ { ControlValue(c::AfRangeNormal), ControlValue(c::AfRangeMacro),
++				ControlValue(c::AfRangeFull) } },
++			    ControlValue(c::AfRangeNormal));
++	context.ctrlMap[&c::AfSpeed] =
++		ControlInfo({ { ControlValue(c::AfSpeedNormal), ControlValue(c::AfSpeedFast) } },
++			    ControlValue(c::AfSpeedNormal));
++	context.ctrlMap[&c::AfMetering] =
++		ControlInfo({ { ControlValue(c::AfMeteringAuto), ControlValue(c::AfMeteringWindows) } },
++			    ControlValue(c::AfMeteringAuto));
++	context.ctrlMap[&c::AfWindows] = ControlInfo(Rectangle{}, Rectangle(65535, 65535, 65535, 65535),
++						     Rectangle{});
++	context.ctrlMap[&c::AfTrigger] =
++		ControlInfo({ { ControlValue(c::AfTriggerStart), ControlValue(c::AfTriggerCancel) } },
++			    ControlValue(c::AfTriggerStart));
++	context.ctrlMap[&c::AfPause] =
++		ControlInfo({ { ControlValue(c::AfPauseImmediate), ControlValue(c::AfPauseDeferred),
++				ControlValue(c::AfPauseResume) } },
++			    ControlValue(c::AfPauseImmediate));
++	/* Dioptres; the real limit depends on the lens, found at configure(). */
++	context.ctrlMap[&c::LensPosition] = ControlInfo(0.0f, 20.0f, 1.0f);
++
++	return 0;
++}
++
++double Af::toDioptres(double code) const
++{
++	return (code - codeInfinity_) * macroDioptres_ / (codeMacro_ - codeInfinity_);
++}
++
++int32_t Af::toCode(double dioptres) const
++{
++	const double code = codeInfinity_ + dioptres * (codeMacro_ - codeInfinity_) / macroDioptres_;
++	return std::clamp(static_cast<int32_t>(std::lround(code)), codeMin_, codeMax_);
++}
++
++/* The dioptres searched for the AfRange. */
++std::pair<double, double> Af::range() const
++{
++	const double lo = std::max(-rangeMargin_, toDioptres(codeMin_));
++	const double hi = toDioptres(codeMax_);
++
++	switch (range_) {
++	case controls::AfRangeMacro:
++		return { std::min(macroFar_, hi), hi };
++	case controls::AfRangeFull:
++		return { lo, hi };
++	case controls::AfRangeNormal:
++	default:
++		return { lo, std::min(normalNear_, hi) };
++	}
++}
++
++int Af::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	const auto &focus = context.configuration.focus;
++
++	hasLens_ = focus.max > focus.min;
++	phase_ = Phase::Idle;
++	state_ = controls::AfStateIdle;
++	context.activeState.af.scanning = false;
++	context.activeState.af.window.reset();
++	measureAfter_ = 0;
++	samples_.clear();
++	scanQueue_.clear();
++	waitSignal_ = false;
++
++	if (!hasLens_)
++		return 0;
++
++	codeMin_ = focus.min;
++	codeMax_ = focus.max;
++
++	const auto &cal = context.calibration.focus;
++	if (cal && cal->infinity >= codeMin_ && cal->macro <= codeMax_) {
++		codeInfinity_ = cal->infinity;
++		codeMacro_ = cal->macro;
++	} else {
++		codeInfinity_ = codeMin_;
++		codeMacro_ = codeMax_;
++	}
++
++	const auto [lo, hi] = range();
++	LOG(IPASoftAf, Info)
++		<< "Lens codes " << codeMin_ << "-" << codeMax_ << ", infinity "
++		<< codeInfinity_ << ", " << macroDioptres_ << " dioptres at "
++		<< codeMacro_ << "; searching " << lo << " to " << hi << " dioptres";
++
++	updateWindow(context);
++
++	if (lensCode_ < 0) {
++		/* First start: the lens at the hyperfocal distance. */
++		lensCode_ = toCode(hyperfocal_);
++		lensTarget_ = lensCode_;
++		context.activeState.af.position = lensCode_;
++		context.activeState.af.changed = true;
++		if (mode_ == controls::AfModeContinuous)
++			trigger_ = true;
++		return 0;
++	}
++
++	/*
++	 * A restart (a photo at another size): the lens is where it was left,
++	 * keep that focus and watch the scene instead of searching again.
++	 */
++	lensTarget_ = lensCode_;
++	context.activeState.af.position = lensCode_;
++	context.activeState.af.changed = true;
++	if (mode_ == controls::AfModeContinuous) {
++		if (everFocused_) {
++			phase_ = Phase::Monitor;
++			state_ = controls::AfStateFocused;
++			refSamples_ = 0;
++			changed_ = 0;
++			waitStable_ = false;
++		} else {
++			trigger_ = true;
++		}
++	}
++
++	return 0;
++}
++
++void Af::updateWindow(IPAContext &context)
++{
++	constexpr unsigned int nx = SwIspStats::kZonesX;
++	constexpr unsigned int ny = SwIspStats::kZonesY;
++
++	/* The centre: 6 x 4 of the 16 x 12 zones. */
++	window_ = { 5, 4, 6, 4 };
++	context.activeState.af.window.reset();
++
++	if (metering_ != controls::AfMeteringWindows || windows_.empty())
++		return;
++
++	/*
++	 * The first window, in pixel array coordinates (the active area, as
++	 * libcamera specifies), through the mode's crop of the array to the
++	 * image the statistics zones divide.
++	 */
++	const IPACameraSensorInfo &info = context.sensorInfo;
++	const Rectangle &r = windows_.front();
++	const Rectangle crop = info.analogCrop.isNull()
++			     ? Rectangle(info.activeAreaSize) : info.analogCrop;
++	if (crop.isNull() || r.isNull())
++		return;
++
++	auto zone = [](int v, int origin, unsigned int length, unsigned int zones) {
++		return std::clamp<int>(static_cast<int64_t>(v - origin) * zones / length,
++				       0, zones - 1);
++	};
++
++	const unsigned int x0 = zone(r.x, crop.x, crop.width, nx);
++	const unsigned int y0 = zone(r.y, crop.y, crop.height, ny);
++	const unsigned int x1 = zone(r.x + r.width - 1, crop.x, crop.width, nx);
++	const unsigned int y1 = zone(r.y + r.height - 1, crop.y, crop.height, ny);
++
++	/* At least 2 x 2 zones, for enough samples. */
++	window_.x = std::min(x0, nx - 2);
++	window_.y = std::min(y0, ny - 2);
++	window_.width = std::max(x1 + 1, window_.x + 2) - window_.x;
++	window_.height = std::max(y1 + 1, window_.y + 2) - window_.y;
++	context.activeState.af.window = window_;
++}
++
++void Af::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext,
++		      const ControlList &controls)
++{
++	namespace c = libcamera::controls;
++
++	const auto &mode = controls.get(c::AfMode);
++	if (mode && *mode != mode_) {
++		mode_ = static_cast<c::AfModeEnum>(*mode);
++		pause_ = Pause::None;
++		if (mode_ == c::AfModeContinuous)
++			trigger_ = true;
++		else
++			cancel_ = true;
++	}
++
++	const auto &afRange = controls.get(c::AfRange);
++	if (afRange)
++		range_ = static_cast<c::AfRangeEnum>(*afRange);
++
++	const auto &speed = controls.get(c::AfSpeed);
++	if (speed)
++		speed_ = static_cast<c::AfSpeedEnum>(*speed);
++
++	const auto &metering = controls.get(c::AfMetering);
++	if (metering && *metering != metering_) {
++		metering_ = static_cast<c::AfMeteringEnum>(*metering);
++		windowsChanged_ = true;
++	}
++
++	const auto &windows = controls.get(c::AfWindows);
++	if (windows) {
++		windows_.assign(windows->begin(), windows->end());
++		windowsChanged_ = true;
++	}
++
++	if (windowsChanged_) {
++		updateWindow(context);
++		windowsChanged_ = false;
++		/* A new spot to focus on (a tap): search there now. */
++		if (mode_ == c::AfModeContinuous && metering_ == c::AfMeteringWindows)
++			trigger_ = true;
++	}
++
++	const auto &trigger = controls.get(c::AfTrigger);
++	if (trigger && mode_ == c::AfModeAuto) {
++		if (*trigger == c::AfTriggerStart)
++			trigger_ = true;
++		else
++			cancel_ = true;
++	}
++
++	const auto &pause = controls.get(c::AfPause);
++	if (pause && mode_ == c::AfModeContinuous) {
++		switch (*pause) {
++		case c::AfPauseImmediate:
++			pause_ = Pause::Paused;
++			cancel_ = true;
++			break;
++		case c::AfPauseDeferred:
++			if (pause_ == Pause::None)
++				pause_ = searching() ? Pause::Deferred : Pause::Paused;
++			break;
++		case c::AfPauseResume:
++			if (pause_ != Pause::None)
++				resume_ = true;
++			pause_ = Pause::None;
++			break;
++		}
++	}
++
++	const auto &position = controls.get(c::LensPosition);
++	if (position && mode_ == c::AfModeManual)
++		manualPosition_ = *position;
++}
++
++/* Sharpness and brightness of the focus window; false without signal. */
++bool Af::measure(const IPAContext &context, const SwIspStats *stats,
++		 double &score, double &luminance) const
++{
++	const std::array<ZoneMeans, kZones> zones = zoneMeans(context, stats);
++	double sharp = 0.0, energy = 0.0, lum = 0.0, count = 0.0;
++
++	for (unsigned int j = window_.y; j < window_.y + window_.height; j++) {
++		for (unsigned int i = window_.x; i < window_.x + window_.width; i++) {
++			const ZoneMeans &z = zones[j * SwIspStats::kZonesX + i];
++			const double g = z.rgb.g();
++
++			sharp += (z.sharpH + sharpDWeight_ * z.sharpD) * z.count;
++			energy += g * g * z.count;
++			lum += g * z.count;
++			count += z.count;
++		}
++	}
++
++	if (count <= 0 || energy <= 0)
++		return false;
++
++	/*
++	 * The differences are of 8 bit values (both greens summed), the
++	 * brightness 0..1: scale the energy to the same units.
++	 */
++	score = sharp / (energy * 510.0 * 510.0);
++	luminance = lum / count;
++
++	return luminance >= kMinLuminance && score > std::max(kNoSignal, minScore_);
++}
++
++void Af::moveTo(IPAContext &context, double dioptres, uint32_t frame)
++{
++	lensTarget_ = toCode(dioptres);
++	stepLens(context);
++
++	unsigned int settle = settleFrames_;
++	if (speed_ == controls::AfSpeedFast && settle > 1)
++		settle--;
++
++	measureAfter_ = frame + settle;
++}
++
++/* One step of the lens towards its target, at most maxMove codes. */
++void Af::stepLens(IPAContext &context)
++{
++	if (lensTarget_ < 0 || lensTarget_ == lensCode_)
++		return;
++
++	const int32_t delta = std::clamp(lensTarget_ - lensCode_, -maxMove_, maxMove_);
++	lensCode_ += delta;
++	context.activeState.af.position = lensCode_;
++	context.activeState.af.changed = true;
++}
++
++bool Af::searching() const
++{
++	return phase_ == Phase::Scan || phase_ == Phase::Climb || phase_ == Phase::Verify;
++}
++
++void Af::startScan(IPAContext &context, uint32_t frame)
++{
++	const auto [lo, hi] = range();
++	double step = coarseStep_;
++	if (speed_ == controls::AfSpeedFast)
++		step *= 1.5;
++
++	/* From the end nearer the lens, so the first move is short. */
++	const double here = toDioptres(lensCode_);
++	const bool upwards = std::abs(here - lo) <= std::abs(here - hi);
++	const unsigned int steps = std::max(1, static_cast<int>(std::ceil((hi - lo) / step)));
++
++	scanQueue_.clear();
++	for (unsigned int i = 0; i <= steps; i++) {
++		double p = lo + (hi - lo) * i / steps;
++		if (upwards)
++			scanQueue_.push_back(p);
++		else
++			scanQueue_.push_front(p);
++	}
++
++	samples_.clear();
++	phase_ = Phase::Scan;
++	state_ = controls::AfStateScanning;
++	context.activeState.af.scanning = true;
++
++	LOG(IPASoftAf, Debug) << "Scanning " << scanQueue_.front() << " to "
++			      << scanQueue_.back() << " dioptres in " << steps << " steps";
++
++	moveTo(context, scanQueue_.front(), frame);
++	scanQueue_.pop_front();
++}
++
++void Af::startClimb(IPAContext &context, uint32_t frame, double score)
++{
++	const auto [lo, hi] = range();
++	const double here = std::clamp(toDioptres(lensCode_), lo, hi);
++
++	samples_.clear();
++	samples_.push_back({ here, score });
++	climbDirection_ = 0;
++	phase_ = Phase::Climb;
++	state_ = controls::AfStateScanning;
++	context.activeState.af.scanning = true;
++
++	/* First towards the nearer end's opposite: more room to go. */
++	const double next = here + climbStep_ <= hi ? here + climbStep_ : here - climbStep_;
++	LOG(IPASoftAf, Debug) << "Climbing from " << here << " dioptres";
++	moveTo(context, next, frame);
++}
++
++/*
++ * The peak through the best sample and its neighbours: the vertex of the
++ * parabola through the logarithms of their scores. None if not concave.
++ */
++std::optional<double> Af::fitPeak(const std::vector<Sample> &sorted, size_t best) const
++{
++	if (best == 0 || best + 1 >= sorted.size())
++		return std::nullopt;
++
++	const Sample &a = sorted[best - 1];
++	const Sample &b = sorted[best];
++	const Sample &c = sorted[best + 1];
++	const double la = std::log(a.score), lb = std::log(b.score), lc = std::log(c.score);
++
++	/*
++	 * Divided differences (the spacing may be unequal): the parabola is
++	 * la + d1 (x - a) + k (x - a) (x - b), its vertex where the
++	 * derivative d1 + k (2x - a - b) is zero.
++	 */
++	const double d1 = (lb - la) / (b.position - a.position);
++	const double d2 = (lc - lb) / (c.position - b.position);
++	const double k = (d2 - d1) / (c.position - a.position);
++	if (k >= 0)
++		return std::nullopt;
++
++	const double vertex = (a.position + b.position) / 2 - d1 / (2 * k);
++	return std::clamp(vertex, a.position, c.position);
++}
++
++/* After a scan or climb: the peak, checked by measuring there. */
++void Af::finishSearch(IPAContext &context, uint32_t frame)
++{
++	std::vector<Sample> sorted = samples_;
++	std::sort(sorted.begin(), sorted.end(),
++		  [](const Sample &a, const Sample &b) { return a.position < b.position; });
++
++	size_t best = 0;
++	double lowest = sorted[0].score;
++	for (size_t i = 0; i < sorted.size(); i++) {
++		if (sorted[i].score > sorted[best].score)
++			best = i;
++		lowest = std::min(lowest, sorted[i].score);
++	}
++
++	/* No clear peak: nothing in the window to focus on. */
++	if (sorted.size() >= 3 && sorted[best].score < lowest * minContrast_) {
++		LOG(IPASoftAf, Debug) << "No peak (contrast "
++				      << sorted[best].score / lowest << "), failed";
++		focused(context, hyperfocal_, false);
++		moveTo(context, hyperfocal_, frame);
++		return;
++	}
++
++	bestScore_ = sorted[best].score;
++	verifyFallback_ = sorted[best].position;
++	verifyTarget_ = fitPeak(sorted, best).value_or(sorted[best].position);
++
++	/* Close to a measured point: no need to check. */
++	if (std::abs(verifyTarget_ - verifyFallback_) < 0.15 * coarseStep_) {
++		moveTo(context, verifyFallback_, frame);
++		focused(context, verifyFallback_, true);
++		return;
++	}
++
++	phase_ = Phase::Verify;
++	moveTo(context, verifyTarget_, frame);
++}
++
++void Af::focused(IPAContext &context, double position, bool success)
++{
++	LOG(IPASoftAf, Info)
++		<< (success ? "Focused at " : "Not focused, at ") << position
++		<< " dioptres (lens " << toCode(position) << ")";
++
++	state_ = success ? controls::AfStateFocused : controls::AfStateFailed;
++	context.activeState.af.scanning = false;
++	everFocused_ = everFocused_ || success;
++
++	if (pause_ == Pause::Deferred)
++		pause_ = Pause::Paused;
++
++	if (mode_ == controls::AfModeContinuous && pause_ == Pause::None) {
++		phase_ = Phase::Monitor;
++		refSamples_ = 0;
++		changed_ = 0;
++		waitStable_ = false;
++	} else {
++		phase_ = Phase::Idle;
++	}
++}
++
++void Af::scanStep(IPAContext &context, uint32_t frame, double score)
++{
++	samples_.push_back({ toDioptres(lensCode_), score });
++
++	/* Past a clear peak: the rest of the range need not be measured. */
++	double best = 0.0, lowest = score;
++	for (const Sample &s : samples_) {
++		best = std::max(best, s.score);
++		lowest = std::min(lowest, s.score);
++	}
++
++	unsigned int below = 0;
++	for (auto it = samples_.rbegin(); it != samples_.rend() && it->score < best * kPastPeak; ++it)
++		below++;
++
++	if (below >= kPastPeakSteps && best > lowest * minContrast_)
++		scanQueue_.clear();
++
++	if (scanQueue_.empty()) {
++		finishSearch(context, frame);
++		return;
++	}
++
++	moveTo(context, scanQueue_.front(), frame);
++	scanQueue_.pop_front();
++}
++
++void Af::climbStep(IPAContext &context, uint32_t frame, double score)
++{
++	const auto [lo, hi] = range();
++	const double here = toDioptres(lensCode_);
++	samples_.push_back({ here, score });
++
++	const Sample &start = samples_.front();
++
++	if (climbDirection_ == 0) {
++		if (samples_.size() == 2) {
++			if (score > start.score * kClimbGain) {
++				climbDirection_ = here > start.position ? 1 : -1;
++			} else {
++				/* Not this way: the other side of the start. */
++				const double other = 2 * start.position - here;
++				if (other >= lo && other <= hi) {
++					moveTo(context, other, frame);
++					return;
++				}
++			}
++		} else if (score > start.score * kClimbGain) {
++			climbDirection_ = here > start.position ? 1 : -1;
++		}
++
++		if (climbDirection_ == 0) {
++			/* Worse on both sides: the start was the peak, or no slope. */
++			double best = 0.0, lowest = samples_[0].score;
++			for (const Sample &s : samples_) {
++				best = std::max(best, s.score);
++				lowest = std::min(lowest, s.score);
++			}
++
++			if (best < lowest * 1.05 && start.score < refScore_ * (1 - maxChange_)) {
++				LOG(IPASoftAf, Debug) << "No slope, scanning";
++				startScan(context, frame);
++				return;
++			}
++
++			finishSearch(context, frame);
++			return;
++		}
++	}
++
++	double best = 0.0;
++	for (const Sample &s : samples_)
++		best = std::max(best, s.score);
++
++	const double next = here + climbDirection_ * climbStep_;
++	if (score < best * 0.9 || next < lo || next > hi) {
++		finishSearch(context, frame);
++		return;
++	}
++
++	moveTo(context, next, frame);
++}
++
++void Af::monitor(IPAContext &context, uint32_t frame, double score, double luminance)
++{
++	if (refSamples_ < kRefSamples) {
++		refScore_ = (refScore_ * refSamples_ + score) / (refSamples_ + 1);
++		refLuminance_ = (refLuminance_ * refSamples_ + luminance) / (refSamples_ + 1);
++		refSamples_++;
++		lastScore_ = score;
++		return;
++	}
++
++	if (!waitStable_) {
++		const double ds = std::abs(score - refScore_) / refScore_;
++		const double dl = std::abs(luminance - refLuminance_) / std::max(refLuminance_, 1e-6);
++
++		if (ds > maxChange_ || dl > luminanceChange_)
++			changed_++;
++		else
++			changed_ = 0;
++
++		if (changed_ >= changeFrames_) {
++			LOG(IPASoftAf, Debug) << "Scene changed (sharpness " << score / refScore_
++					      << ", brightness " << luminance / refLuminance_
++					      << "), waiting for it to settle";
++			waitStable_ = true;
++			stableCount_ = 0;
++		}
++	} else {
++		/* Steady picture: the phone stopped moving. Then search. */
++		if (std::abs(score - lastScore_) < stableChange_ * std::max(lastScore_, 1e-9))
++			stableCount_++;
++		else
++			stableCount_ = 0;
++
++		if (stableCount_ >= 2) {
++			waitStable_ = false;
++			changed_ = 0;
++			startClimb(context, frame, score);
++		}
++	}
++
++	lastScore_ = score;
++}
++
++void Af::process(IPAContext &context, const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 const SwIspStats *stats, ControlList &metadata)
++{
++	if (!hasLens_)
++		return;
++
++	namespace c = libcamera::controls;
++
++	/* Large moves continue frame by frame. */
++	stepLens(context);
++
++	if (cancel_) {
++		cancel_ = false;
++		scanQueue_.clear();
++		if (searching()) {
++			state_ = c::AfStateIdle;
++			context.activeState.af.scanning = false;
++		}
++		phase_ = Phase::Idle;
++		if (mode_ == c::AfModeManual)
++			state_ = c::AfStateIdle;
++	}
++
++	if (mode_ == c::AfModeManual && manualPosition_) {
++		lensTarget_ = toCode(*manualPosition_);
++		manualPosition_.reset();
++		stepLens(context);
++	}
++
++	if (resume_) {
++		resume_ = false;
++		if (mode_ == c::AfModeContinuous)
++			trigger_ = !everFocused_ || state_ != c::AfStateFocused;
++		if (!trigger_ && mode_ == c::AfModeContinuous) {
++			phase_ = Phase::Monitor;
++			refSamples_ = 0;
++		}
++	}
++
++	metadata.set(c::AfState, state_);
++	metadata.set(c::AfPauseState, pause_ == Pause::Paused     ? c::AfPauseStatePaused
++				      : pause_ == Pause::Deferred ? c::AfPauseStatePausing
++								  : c::AfPauseStateRunning);
++	metadata.set(c::LensPosition, static_cast<float>(toDioptres(lensCode_)));
++
++	if (!stats->valid || frame < measureAfter_ || lensCode_ != lensTarget_)
++		return;
++
++	double score, luminance;
++	const bool signal = measure(context, stats, score, luminance);
++	if (signal)
++		metadata.set(c::FocusFoM, static_cast<int32_t>(std::min(score * 1e6, 2e9)));
++
++	if (waitSignal_ && signal) {
++		waitSignal_ = false;
++		trigger_ = mode_ == c::AfModeContinuous;
++	}
++
++	if (trigger_ && pause_ == Pause::None) {
++		/*
++		 * Not while the exposure is still changing a lot (the start):
++		 * the scores of frames of different brightness don't compare.
++		 */
++		if (context.activeState.agc.converging && exposureWait_ < kMaxExposureWait) {
++			exposureWait_++;
++			return;
++		}
++
++		exposureWait_ = 0;
++		trigger_ = false;
++		startScan(context, frame);
++		return;
++	}
++
++	if (!signal) {
++		/* Covered or black: nothing to search for; keep the lens. */
++		if (searching()) {
++			scanQueue_.clear();
++			focused(context, toDioptres(lensCode_), false);
++			/*
++			 * Continuous focus searches again once there is a
++			 * picture (the start, before the exposure caught up).
++			 */
++			if (mode_ == controls::AfModeContinuous && pause_ == Pause::None) {
++				phase_ = Phase::Idle;
++				waitSignal_ = true;
++			}
++		}
++		return;
++	}
++
++	switch (phase_) {
++	case Phase::Scan:
++		scanStep(context, frame, score);
++		break;
++
++	case Phase::Climb:
++		climbStep(context, frame, score);
++		break;
++
++	case Phase::Verify:
++		if (score >= bestScore_ * kVerifyShare) {
++			focused(context, verifyTarget_, true);
++		} else {
++			LOG(IPASoftAf, Debug) << "Fitted peak " << verifyTarget_
++					      << " measured " << score / bestScore_
++					      << " of the best, back to " << verifyFallback_;
++			moveTo(context, verifyFallback_, frame);
++			focused(context, verifyFallback_, true);
++		}
++		break;
++
++	case Phase::Monitor:
++		if (pause_ == Pause::None)
++			monitor(context, frame, score, luminance);
++		break;
++
++	case Phase::Idle:
++		break;
++	}
++}
++
++REGISTER_IPA_ALGORITHM(Af, "Af")
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+new file mode 100644
+index 0000000..e36f1d1
+--- /dev/null
++++ b/src/ipa/simple/algorithms/af.h
+@@ -0,0 +1,148 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detection autofocus for the software ISP
++ */
++
++#pragma once
++
++#include <deque>
++#include <optional>
++#include <stdint.h>
++#include <vector>
++
++#include <libcamera/control_ids.h>
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++class Af : public Algorithm
++{
++public:
++	Af() = default;
++	~Af() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
++	void process(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     const SwIspStats *stats,
++		     ControlList &metadata) override;
++
++private:
++	enum class Phase {
++		Idle,		/* Manual, auto waiting for a trigger, or paused */
++		Scan,		/* Stepping over the range */
++		Climb,		/* Continuous: searching around the lens position */
++		Verify,		/* At the fitted peak, checking it */
++		Monitor,	/* Continuous: focused, watching the scene */
++	};
++
++	struct Sample {
++		double position;	/* dioptres */
++		double score;
++	};
++
++	/* Lens model. */
++	double toDioptres(double code) const;
++	int32_t toCode(double dioptres) const;
++	std::pair<double, double> range() const;
++
++	/* Measurement. */
++	bool measure(const IPAContext &context, const SwIspStats *stats,
++		     double &score, double &luminance) const;
++	void updateWindow(IPAContext &context);
++
++	/* Lens moves. */
++	void moveTo(IPAContext &context, double dioptres, uint32_t frame);
++	void stepLens(IPAContext &context);
++
++	/* Search. */
++	void startScan(IPAContext &context, uint32_t frame);
++	void startClimb(IPAContext &context, uint32_t frame, double score);
++	void finishSearch(IPAContext &context, uint32_t frame);
++	void focused(IPAContext &context, double position, bool success);
++	void scanStep(IPAContext &context, uint32_t frame, double score);
++	void climbStep(IPAContext &context, uint32_t frame, double score);
++	void monitor(IPAContext &context, uint32_t frame, double score, double luminance);
++	std::optional<double> fitPeak(const std::vector<Sample> &samples, size_t best) const;
++	bool searching() const;
++
++	/* Tuning. */
++	double macroDioptres_ = 10.0;
++	double rangeMargin_ = 0.5;
++	double normalNear_ = 8.0;
++	double macroFar_ = 3.0;
++	double coarseStep_ = 1.0;
++	double climbStep_ = 0.6;
++	unsigned int settleFrames_ = 2;
++	double maxChange_ = 0.3;
++	double luminanceChange_ = 0.25;
++	unsigned int changeFrames_ = 3;
++	double stableChange_ = 0.08;
++	double minContrast_ = 1.12;
++	double minScore_ = 0.0;
++	int32_t maxMove_ = 128;
++	double hyperfocal_ = 0.7;
++	double sharpDWeight_ = 0.5;
++
++	/* Lens. */
++	bool hasLens_ = false;
++	int32_t codeMin_ = 0;
++	int32_t codeMax_ = 0;
++	int32_t codeInfinity_ = 0;
++	int32_t codeMacro_ = 0;
++	int32_t lensCode_ = -1;		/* where the lens is (or is going) */
++	int32_t lensTarget_ = -1;	/* where it is to end up */
++	uint32_t measureAfter_ = 0;
++
++	/* Controls. */
++	controls::AfModeEnum mode_ = controls::AfModeContinuous;
++	controls::AfRangeEnum range_ = controls::AfRangeNormal;
++	controls::AfSpeedEnum speed_ = controls::AfSpeedNormal;
++	controls::AfMeteringEnum metering_ = controls::AfMeteringAuto;
++	std::vector<Rectangle> windows_;
++	bool windowsChanged_ = false;
++	bool trigger_ = false;
++	/* A search found no picture: search once there is one. */
++	bool waitSignal_ = false;
++	unsigned int exposureWait_ = 0;
++	bool cancel_ = false;
++	std::optional<double> manualPosition_;
++	enum class Pause { None, Deferred, Paused } pause_ = Pause::None;
++	bool resume_ = false;
++
++	/* Search state. */
++	Phase phase_ = Phase::Idle;
++	controls::AfStateEnum state_ = controls::AfStateIdle;
++	std::vector<Sample> samples_;
++	std::deque<double> scanQueue_;
++	int climbDirection_ = 0;
++	double verifyTarget_ = 0.0;
++	double verifyFallback_ = 0.0;
++	double bestScore_ = 0.0;
++
++	/* Monitoring. */
++	double refScore_ = 0.0;
++	double refLuminance_ = 0.0;
++	unsigned int refSamples_ = 0;
++	unsigned int changed_ = 0;
++	bool waitStable_ = false;
++	double lastScore_ = 0.0;
++	unsigned int stableCount_ = 0;
++
++	/* Zones measured. */
++	ZoneRect window_{};
++
++	/* Kept over a camera restart. */
++	bool everFocused_ = false;
++};
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index a13a755..697e0d2 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -3,193 +3,527 @@
+  * Copyright (C) 2024, Red Hat Inc.
+  *
+  * Exposure and gain
++ *
++ * Mean luminance regulation from libipa (as the rkisp1 IPA), on the software
++ * ISP's zone statistics:
++ *
++ * - the zones are weighted by the metering mode (centre weighted, spot,
++ *   matrix; spot meters on the autofocus window when one is set), with the
++ *   white balance gains applied, clipped samples counted as white;
++ * - constraint modes (highlights kept below a level) and exposure modes
++ *   (how the exposure is divided between time and gain) as in the tuning file;
++ * - exposure times are multiples of the light's flicker period when longer
++ *   than one (AeFlickerMode, the period from the tuning file by default);
++ * - the frame is lengthened for exposures longer than it (VBLANK), within
++ *   FrameDurationLimits for automatic exposure, without limit for a manual one;
++ * - what the sensor's gain cannot give is applied as a digital gain;
++ * - the exposure holds still while the autofocus searches;
++ * - the exposure is kept over a camera restart (a mode switch for a photo).
++ *
++ *   - Agc:
++ *       relativeLuminanceTarget: 0.16
++ *       AeConstraintMode: ...
++ *       AeExposureMode: ...
++ *       AeMeteringMode: { MeteringMatrix: [ 192 weights ], ... }
++ *       frameDurationLimits: [ 33333, 66666 ]
++ *       flickerPeriod: 10000
++ *       maxDigitalGain: 4.0
++ *       lux: { referenceExposureTime: ..., referenceAnalogueGain: ...,
++ *              referenceDigitalGain: ..., referenceY: ..., referenceLux: ... }
+  */
+ 
+ #include "agc.h"
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <numeric>
+ #include <stdint.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+-#include "control_ids.h"
++#include <libcamera/control_ids.h>
++
++#include "libipa/camera_sensor_helper.h"
++#include "libipa/histogram.h"
++
++#include "../zones.h"
+ 
+ namespace libcamera {
+ 
++using namespace std::literals::chrono_literals;
++
+ LOG_DEFINE_CATEGORY(IPASoftExposure)
+ 
+ namespace ipa::soft::algorithms {
+ 
+-/*
+- * The number of bins to use for the optimal exposure calculations.
+- */
+-static constexpr unsigned int kExposureBinsCount = 5;
++namespace {
+ 
+-/*
+- * The exposure is optimal when the mean sample value of the histogram is
+- * in the middle of the range.
+- */
+-static constexpr float kExposureOptimal = kExposureBinsCount / 2.0;
++/* Luminance of linear RGB. */
++constexpr double kRedY = 0.299;
++constexpr double kGreenY = 0.587;
++constexpr double kBlueY = 0.114;
+ 
++/* While the autofocus searches, only changes of more than this many stops. */
++constexpr double kScanHoldStops = 1.0;
+ /*
+- * This implements the hysteresis for the exposure adjustment.
+- * It is small enough to have the exposure close to the optimal, and is big
+- * enough to prevent the exposure from wobbling around the optimal value.
++ * Frames a change takes to show, and to show in the controls reported with
++ * the frames: without a frame start event the sensor's controls are known
++ * only to a frame or so. No new decision until then.
+  */
+-static constexpr float kExposureSatisfactory = 0.2;
++constexpr uint32_t kSettleFrames = 3;
+ 
+-/*
+- * Proportional gain for exposure/gain adjustment. Maps the MSV error to a
+- * multiplicative correction factor:
+- *
+- *   factor = 1.0 + kExpProportionalGain * error
+- *
+- * With kExpProportionalGain = 0.04:
+- *   - max error ~2.5 -> factor 1.10 (~10% step, same as before)
+- *   - error 1.0      -> factor 1.04 (~4% step)
+- *   - error 0.3      -> factor 1.012 (~1.2% step)
+- *
+- * This replaces the fixed 10% bang-bang step with a proportional correction
+- * that converges smoothly and avoids overshooting near the target.
+- */
+-static constexpr float kExpProportionalGain = 0.04;
+-
+-/*
+- * Maximum multiplicative step per frame, to bound the correction when the
+- * scene changes dramatically.
+- */
+-static constexpr float kExpMaxStep = 0.15;
++} /* namespace */
+ 
+ Agc::Agc()
+ {
+ }
+ 
+-void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV)
++int Agc::parseMeteringModes(const ValueNode &tuningData)
+ {
+-	int32_t &exposure = frameContext.sensor.exposure;
+-	double &again = frameContext.sensor.gain;
++	constexpr unsigned int nx = SwIspStats::kZonesX;
++	constexpr unsigned int ny = SwIspStats::kZonesY;
++
++	/* Defaults, replaced by the tuning file's. */
++	std::vector<double> centre(kZones), spot(kZones), matrix(kZones, 1.0);
++	for (unsigned int j = 0; j < ny; j++) {
++		for (unsigned int i = 0; i < nx; i++) {
++			const double dx = (i + 0.5) / nx - 0.5;
++			const double dy = (j + 0.5) / ny - 0.5;
++
++			centre[j * nx + i] = 1.0 + 3.0 * std::exp(-(dx * dx + dy * dy) / (2 * 0.2 * 0.2));
++			spot[j * nx + i] = std::abs(dx) < 0.13 && std::abs(dy) < 0.13 ? 1.0 : 0.0;
++		}
++	}
++	meteringModes_[controls::MeteringCentreWeighted] = centre;
++	meteringModes_[controls::MeteringSpot] = spot;
++	meteringModes_[controls::MeteringMatrix] = matrix;
++
++	const ValueNode &modes = tuningData[controls::AeMeteringMode.name()];
++	if (modes.isDictionary()) {
++		for (const auto &[name, weights] : modes.asDict()) {
++			auto it = controls::AeMeteringModeNameValueMap.find(name);
++			if (it == controls::AeMeteringModeNameValueMap.end()) {
++				LOG(IPASoftExposure, Warning)
++					<< "Skipping unknown metering mode '" << name << "'";
++				continue;
++			}
++
++			std::vector<double> w = weights.get<std::vector<double>>().value_or(utils::defopt);
++			if (w.size() != kZones) {
++				LOG(IPASoftExposure, Error)
++					<< "Metering mode '" << name << "' needs "
++					<< kZones << " weights";
++				return -EINVAL;
++			}
++			meteringModes_[it->second] = w;
++		}
++	}
+ 
+-	double error = kExposureOptimal - exposureMSV;
++	return 0;
++}
+ 
+-	if (std::abs(error) <= kExposureSatisfactory)
+-		return;
++int Agc::init(IPAContext &context, const ValueNode &tuningData)
++{
++	int ret = parseTuningData(tuningData);
++	if (ret)
++		return ret;
++
++	ret = parseMeteringModes(tuningData);
++	if (ret)
++		return ret;
++
++	if (tuningData.contains("lux"))
++		luxValid_ = lux_.parseTuningData(tuningData["lux"]) == 0;
++
++	maxDigitalGain_ = std::clamp(tuningData["maxDigitalGain"].get<double>(4.0), 1.0, 16.0);
++
++	std::vector<double> fdl = tuningData["frameDurationLimits"]
++					  .get<std::vector<double>>()
++					  .value_or(std::vector<double>{ 33333.0, 66666.0 });
++	if (fdl.size() != 2 || fdl[0] <= 0 || fdl[1] < fdl[0])
++		fdl = { 33333.0, 66666.0 };
++	defaultMinFrameDuration_ = fdl[0] * 1.0us;
++	defaultMaxFrameDuration_ = fdl[1] * 1.0us;
++
++	const double flicker = tuningData["flickerPeriod"].get<double>(10000.0);
++	flickerPeriod_ = flicker * 1.0us;
++	flickerMode_ = flicker > 0 ? controls::FlickerManual : controls::FlickerOff;
++
++	std::vector<ControlValue> meteringModes;
++	for (const auto &[mode, weights] : meteringModes_)
++		meteringModes.push_back(ControlValue(mode));
++
++	namespace c = controls;
++	context.ctrlMap[&c::AeEnable] = ControlInfo(false, true, true);
++	context.ctrlMap[&c::ExposureTimeMode] =
++		ControlInfo({ { ControlValue(c::ExposureTimeModeAuto),
++				ControlValue(c::ExposureTimeModeManual) } },
++			    ControlValue(c::ExposureTimeModeAuto));
++	context.ctrlMap[&c::AnalogueGainMode] =
++		ControlInfo({ { ControlValue(c::AnalogueGainModeAuto),
++				ControlValue(c::AnalogueGainModeManual) } },
++			    ControlValue(c::AnalogueGainModeAuto));
++	/* Microseconds; clamped to what the sensor mode allows when applied. */
++	context.ctrlMap[&c::ExposureTime] = ControlInfo(10, 1000000, 10000);
++	context.ctrlMap[&c::AnalogueGain] = ControlInfo(1.0f, 64.0f, 1.0f);
++	context.ctrlMap[&c::ExposureValue] = ControlInfo(-4.0f, 4.0f, 0.0f);
++	context.ctrlMap[&c::AeMeteringMode] =
++		ControlInfo(meteringModes, ControlValue(c::MeteringCentreWeighted));
++	context.ctrlMap[&c::AeFlickerMode] =
++		ControlInfo({ { ControlValue(c::FlickerOff), ControlValue(c::FlickerManual) } },
++			    ControlValue(static_cast<int32_t>(flickerMode_)));
++	context.ctrlMap[&c::AeFlickerPeriod] =
++		ControlInfo(100, 1000000, static_cast<int32_t>(flicker > 0 ? flicker : 10000));
++	context.ctrlMap[&c::FrameDurationLimits] =
++		ControlInfo(static_cast<int64_t>(1000), static_cast<int64_t>(1000000),
++			    Span<const int64_t, 2>{ { static_cast<int64_t>(fdl[0]),
++						      static_cast<int64_t>(fdl[1]) } });
++	context.ctrlMap.merge(controls());
++
++	return 0;
++}
++
++int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	const auto &agc = context.configuration.agc;
++	const utils::Duration lineDuration = agc.lineDuration;
++
++	AgcMeanLuminance::configure(lineDuration, context.camHelper);
++
++	minExposureTime_ = agc.exposureMin * lineDuration;
++	maxExposureTime_ = agc.exposureMax * lineDuration;
++	minGain_ = agc.againMin;
++	maxGain_ = agc.againMax;
++
++	if (!frameDurationSet_) {
++		minFrameDuration_ = defaultMinFrameDuration_;
++		maxFrameDuration_ = defaultMaxFrameDuration_;
++	}
++	if (manualExposureTime_ == utils::Duration(0))
++		manualExposureTime_ = 10ms;
+ 
+ 	/*
+-	 * Compute a proportional correction factor. The sign of the error
+-	 * determines the direction: positive error means too dark (increase),
+-	 * negative means too bright (decrease).
++	 * Start from the exposure the previous session ended with: a restart
++	 * for a photo then comes out right at once. The first session starts at
++	 * 10 ms and gain 1, and converges fast (the startup frames).
+ 	 */
+-	float step = std::clamp(static_cast<float>(error) * kExpProportionalGain,
+-				-kExpMaxStep, kExpMaxStep);
+-	float factor = 1.0f + step;
+-
+-	if (factor > 1.0f) {
+-		/* Scene too dark: increase exposure first, then gain. */
+-		if (exposure < context.configuration.agc.exposureMax) {
+-			int32_t next = static_cast<int32_t>(exposure * factor);
+-			exposure = std::max(next, exposure + 1);
+-		} else {
+-			double next = again * factor;
+-			if (next - again < context.configuration.agc.againMinStep)
+-				again += context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		}
+-	} else {
+-		/* Scene too bright: decrease gain first, then exposure. */
+-		if (again > context.configuration.agc.again10) {
+-			double next = again * factor;
+-			if (again - next < context.configuration.agc.againMinStep)
+-				again -= context.configuration.agc.againMinStep;
+-			else
+-				again = next;
+-		} else {
+-			int32_t next = static_cast<int32_t>(exposure * factor);
+-			exposure = std::min(next, exposure - 1);
+-		}
++	utils::Duration exposureValue = lastExposureValue_ > utils::Duration(0)
++				      ? lastExposureValue_ : 10ms;
++	auto helper = exposureModeHelpers().at(exposureMode_);
++	helper->setLimits(minExposureTime_,
++			  std::clamp(maxFrameDuration_, minExposureTime_, maxExposureTime_),
++			  minGain_, maxGain_);
++	auto [time, gain, qGain, dGain] = helper->splitExposure(exposureValue);
++	setExposure(context, time, gain, std::clamp(qGain * dGain, 1.0, maxDigitalGain_));
++
++	context.activeState.agc.valid = true;
++	context.activeState.agc.converging = true;
++	context.activeState.lux.lux = 0;
++	lastChangeFrame_ = 0;
++	resetFrameCount();
++
++	LOG(IPASoftExposure, Debug)
++		<< "Exposure time " << minExposureTime_ << "-" << maxExposureTime_
++		<< ", gain " << minGain_ << "-" << maxGain_
++		<< ", starting at " << time << " x " << gain;
++
++	return 0;
++}
++
++void Agc::queueRequest([[maybe_unused]] IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] IPAFrameContext &frameContext,
++		       const ControlList &controls)
++{
++	namespace c = libcamera::controls;
++
++	const auto &aeEnable = controls.get(c::AeEnable);
++	if (aeEnable) {
++		autoExposure_ = *aeEnable;
++		autoGain_ = *aeEnable;
+ 	}
+ 
+-	exposure = std::clamp(exposure, context.configuration.agc.exposureMin,
+-			      context.configuration.agc.exposureMax);
+-	again = std::clamp(again, context.configuration.agc.againMin,
+-			   context.configuration.agc.againMax);
++	const auto &etMode = controls.get(c::ExposureTimeMode);
++	if (etMode)
++		autoExposure_ = *etMode == c::ExposureTimeModeAuto;
+ 
+-	context.activeState.agc.exposure = exposure;
+-	context.activeState.agc.again = again;
++	const auto &agMode = controls.get(c::AnalogueGainMode);
++	if (agMode)
++		autoGain_ = *agMode == c::AnalogueGainModeAuto;
+ 
+-	LOG(IPASoftExposure, Debug)
+-		<< "exposureMSV " << exposureMSV
+-		<< " error " << error << " factor " << factor
+-		<< " exp " << exposure << " again " << again;
++	const auto &exposureTime = controls.get(c::ExposureTime);
++	if (exposureTime)
++		manualExposureTime_ = std::max<int32_t>(*exposureTime, 1) * 1.0us;
++
++	const auto &gain = controls.get(c::AnalogueGain);
++	if (gain)
++		manualGain_ = std::max(*gain, 1.0f);
++
++	const auto &ev = controls.get(c::ExposureValue);
++	if (ev)
++		exposureValue_ = std::clamp(*ev, -4.0f, 4.0f);
++
++	const auto &metering = controls.get(c::AeMeteringMode);
++	if (metering && meteringModes_.count(*metering))
++		meteringMode_ = static_cast<c::AeMeteringModeEnum>(*metering);
++
++	const auto &constraint = controls.get(c::AeConstraintMode);
++	if (constraint && constraintModes().count(*constraint))
++		constraintMode_ = static_cast<c::AeConstraintModeEnum>(*constraint);
++
++	const auto &exposureMode = controls.get(c::AeExposureMode);
++	if (exposureMode && exposureModeHelpers().count(*exposureMode))
++		exposureMode_ = static_cast<c::AeExposureModeEnum>(*exposureMode);
++
++	const auto &flicker = controls.get(c::AeFlickerMode);
++	if (flicker)
++		flickerMode_ = *flicker == c::FlickerManual ? c::FlickerManual : c::FlickerOff;
++
++	const auto &flickerPeriod = controls.get(c::AeFlickerPeriod);
++	if (flickerPeriod && *flickerPeriod > 0)
++		flickerPeriod_ = *flickerPeriod * 1.0us;
++
++	const auto &fdl = controls.get(c::FrameDurationLimits);
++	if (fdl) {
++		int64_t lo = std::clamp<int64_t>((*fdl)[0], 1000, 1000000);
++		int64_t hi = std::clamp<int64_t>((*fdl)[1], lo, 1000000);
++
++		minFrameDuration_ = lo * 1.0us;
++		maxFrameDuration_ = hi * 1.0us;
++		frameDurationSet_ = true;
++	}
+ }
+ 
+-void Agc::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext,
+-		  const SwIspStats *stats,
+-		  ControlList &metadata)
++/* Vertical blanking for an exposure: the frame long enough, never too short. */
++int32_t Agc::vblankFor(const IPAContext &context, int32_t exposure) const
+ {
+-	utils::Duration exposureTime =
+-		context.configuration.agc.lineDuration * frameContext.sensor.exposure;
+-	metadata.set(controls::ExposureTime, exposureTime.get<std::micro>());
+-	metadata.set(controls::AnalogueGain, frameContext.sensor.gain);
+-
+-	if (!context.activeState.agc.valid) {
+-		/*
+-		 * Init active-state from sensor values in case updateExposure()
+-		 * does not run for the first frame.
+-		 */
+-		context.activeState.agc.exposure = frameContext.sensor.exposure;
+-		context.activeState.agc.again = frameContext.sensor.gain;
+-		context.activeState.agc.valid = true;
++	const auto &vblank = context.configuration.vblank;
++	if (!vblank.present)
++		return vblank.def;
++
++	const int32_t height = context.sensorInfo.outputSize.height;
++	const utils::Duration lineDuration = context.configuration.agc.lineDuration;
++	const int32_t forFrameDuration =
++		static_cast<int32_t>(minFrameDuration_ / lineDuration) - height;
++	const int32_t forExposure = exposure + vblank.margin - height;
++
++	return std::clamp(std::max({ forFrameDuration, forExposure, vblank.def }),
++			  vblank.min, vblank.max);
++}
++
++void Agc::setExposure(IPAContext &context, utils::Duration exposureTime,
++		      double gain, double dgain)
++{
++	auto &agc = context.activeState.agc;
++	const auto &config = context.configuration.agc;
++
++	agc.exposure = std::clamp(static_cast<int32_t>(exposureTime / config.lineDuration),
++				  config.exposureMin, config.exposureMax);
++	agc.again = std::clamp(gain, config.againMin, config.againMax);
++	agc.dgain = dgain;
++	agc.vblank = vblankFor(context, agc.exposure);
++
++	lastExposureValue_ = agc.exposure * config.lineDuration * agc.again * agc.dgain;
++}
++
++double Agc::estimateLuminance(double gain) const
++{
++	double ySum = 0.0, wSum = 0.0;
++
++	for (unsigned int i = 0; i < zoneY_.size(); i++) {
++		ySum += std::min(zoneY_[i] * gain, 1.0) * weights_[i];
++		wSum += weights_[i];
+ 	}
+ 
+-	if (!stats->valid) {
+-		/*
+-		 * Use the new exposure and gain values calculated the last time
+-		 * there were valid stats.
+-		 */
+-		frameContext.sensor.exposure = context.activeState.agc.exposure;
+-		frameContext.sensor.gain = context.activeState.agc.again;
++	return wSum > 0 ? ySum / wSum : 0.0;
++}
++
++/* The metering mode's weights, the autofocus window's for spot metering. */
++std::vector<double> Agc::meteringWeights(const IPAContext &context) const
++{
++	const std::vector<double> &weights = meteringModes_.at(meteringMode_);
++	const auto &window = context.activeState.af.window;
++
++	if (meteringMode_ != controls::MeteringSpot || !window.has_value())
++		return weights;
++
++	std::vector<double> spot(kZones, 0.0);
++	for (unsigned int j = window->y; j < window->y + window->height; j++)
++		for (unsigned int i = window->x; i < window->x + window->width; i++)
++			spot[j * SwIspStats::kZonesX + i] = 1.0;
++
++	return spot;
++}
++
++void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		  IPAFrameContext &frameContext, DebayerParams *params)
++{
++	/* After the white balance: the digital gain on top of its gains. */
++	frameContext.dgain = context.activeState.agc.dgain;
++	params->gains = params->gains * static_cast<float>(frameContext.dgain);
++}
++
++void Agc::fillMetadata(const IPAContext &context, const IPAFrameContext &frameContext,
++		       ControlList &metadata)
++{
++	const utils::Duration lineDuration = context.configuration.agc.lineDuration;
++	const int32_t height = context.sensorInfo.outputSize.height;
++
++	metadata.set(controls::ExposureTime,
++		     static_cast<int32_t>(utils::Duration(frameContext.sensor.exposure * lineDuration).get<std::micro>()));
++	metadata.set(controls::AnalogueGain, static_cast<float>(frameContext.sensor.gain));
++	metadata.set(controls::DigitalGain, static_cast<float>(frameContext.dgain));
++	metadata.set(controls::FrameDuration,
++		     static_cast<int64_t>(utils::Duration((height + frameContext.sensor.vblank) *
++							    lineDuration).get<std::micro>()));
++	metadata.set(controls::ExposureTimeMode, autoExposure_ ? controls::ExposureTimeModeAuto
++							       : controls::ExposureTimeModeManual);
++	metadata.set(controls::AnalogueGainMode, autoGain_ ? controls::AnalogueGainModeAuto
++							   : controls::AnalogueGainModeManual);
++	metadata.set(controls::AeMeteringMode, meteringMode_);
++	metadata.set(controls::AeConstraintMode, constraintMode_);
++	metadata.set(controls::AeExposureMode, exposureMode_);
++	metadata.set(controls::AeFlickerMode, flickerMode_);
++	metadata.set(controls::ExposureValue, static_cast<float>(exposureValue_));
++	metadata.set(controls::AeState,
++		     !autoExposure_ && !autoGain_ ? controls::AeStateIdle
++		     : context.activeState.agc.converging ? controls::AeStateSearching
++							  : controls::AeStateConverged);
++	if (context.activeState.lux.lux > 0)
++		metadata.set(controls::Lux, static_cast<float>(context.activeState.lux.lux));
++}
++
++void Agc::process(IPAContext &context, const uint32_t frame,
++		  IPAFrameContext &frameContext, const SwIspStats *stats,
++		  ControlList &metadata)
++{
++	auto &agc = context.activeState.agc;
++	const utils::Duration lineDuration = context.configuration.agc.lineDuration;
++
++	fillMetadata(context, frameContext, metadata);
++
++	/* The latest values go to the sensor, also between statistics. */
++	auto sendLatest = [&]() {
++		frameContext.sensor.exposure = agc.exposure;
++		frameContext.sensor.gain = agc.again;
++	};
++
++	if (!stats->valid || frameContext.sensor.exposure <= 0 ||
++	    frame < lastChangeFrame_ + kSettleFrames) {
++		sendLatest();
+ 		return;
+ 	}
+ 
++	/* Zone luminances, with the white balance, clipped samples as white. */
++	const std::array<ZoneMeans, kZones> zones = zoneMeans(context, stats);
++	const RGB<float> &wb = context.activeState.awb.gains;
++	zoneY_.resize(kZones);
++	weights_ = meteringWeights(context);
++	for (unsigned int i = 0; i < kZones; i++) {
++		const ZoneMeans &z = zones[i];
++		const double y = kRedY * z.rgb.r() * wb.r() + kGreenY * z.rgb.g() * wb.g() +
++				 kBlueY * z.rgb.b() * wb.b();
++
++		zoneY_[i] = (1.0 - z.saturated) * std::min(y, 1.0) + z.saturated;
++		if (!z.count)
++			weights_[i] = 0.0;
++	}
++
++	/* The exposure the statistics were taken with. */
++	const utils::Duration exposureTime = frameContext.sensor.exposure * lineDuration;
++	const double analogueGain = frameContext.sensor.gain;
++	const utils::Duration effectiveExposureValue = exposureTime * analogueGain;
++
++	Histogram hist({ stats->yHistogram.data(), SwIspStats::kYHistogramSize });
++
++	if (luxValid_) {
++		context.activeState.lux.lux =
++			lux_.estimateLux(exposureTime, analogueGain, frameContext.dgain, hist);
++		setLux(context.activeState.lux.lux);
++	}
++
++	/* Limits: the sensor's, the frame duration's, or the manual values. */
++	utils::Duration minTime, maxTime;
++	double minGain, maxGain;
++
++	if (autoExposure_) {
++		minTime = minExposureTime_;
++		maxTime = std::clamp(utils::Duration(maxFrameDuration_ -
++						     context.configuration.vblank.margin * lineDuration),
++				     minExposureTime_, maxExposureTime_);
++	} else {
++		minTime = std::clamp(manualExposureTime_, minExposureTime_, maxExposureTime_);
++		maxTime = minTime;
++	}
++
++	if (autoGain_) {
++		minGain = minGain_;
++		maxGain = maxGain_;
++	} else {
++		minGain = std::clamp(manualGain_, minGain_, maxGain_);
++		maxGain = minGain;
++	}
++
++	setLimits(minTime, maxTime, minGain, maxGain, {});
++	setExposureCompensation(std::exp2(exposureValue_));
++
+ 	/*
+-	 * Calculate Mean Sample Value (MSV) according to formula from:
+-	 * https://www.araa.asn.au/acra/acra2007/papers/paper84final.pdf
++	 * More than a stop off (a new scene, auto after manual): converge at
++	 * once, as at the start, rather than through the slow filter. The
++	 * settling wait after each change keeps that from overshooting.
+ 	 */
+-	const auto &histogram = stats->yHistogram;
+-	const unsigned int blackLevelHistIdx =
+-		context.activeState.blc.level / (256 / SwIspStats::kYHistogramSize);
+-	const unsigned int histogramSize =
+-		SwIspStats::kYHistogramSize - blackLevelHistIdx;
+-	const unsigned int yHistValsPerBin = histogramSize / kExposureBinsCount;
+-	const unsigned int yHistValsPerBinMod =
+-		histogramSize / (histogramSize % kExposureBinsCount + 1);
+-	int exposureBins[kExposureBinsCount] = {};
+-	unsigned int denom = 0;
+-	unsigned int num = 0;
+-
+-	if (yHistValsPerBin == 0) {
+-		LOG(IPASoftExposure, Debug)
+-			<< "Not adjusting exposure due to insufficient histogram data";
+-		return;
++	const double luminance = estimateLuminance(1.0);
++	if (luminance > 0 && std::abs(std::log2(effectiveYTarget() / luminance)) > 1.0)
++		resetFrameCount();
++
++	auto [newTime, newGain, qGain, dGain] =
++		calculateNewEv(constraintMode_, exposureMode_, hist, effectiveExposureValue);
++	/* Fully manual: no digital gain behind the application's back. */
++	double newDgain = autoExposure_ || autoGain_
++			? std::clamp(qGain * dGain, 1.0, maxDigitalGain_) : 1.0;
++
++	/*
++	 * Exposures longer than the light's flicker period: whole periods, the
++	 * rest by gain (the light then looks the same in every line).
++	 */
++	if (autoExposure_ && flickerMode_ == controls::FlickerManual &&
++	    flickerPeriod_ > utils::Duration(0) && newTime > flickerPeriod_) {
++		utils::Duration total = newTime * newGain * newDgain;
++		utils::Duration t = std::floor(newTime / flickerPeriod_) * flickerPeriod_;
++
++		t = std::clamp(t, minTime, maxTime);
++		double g = std::clamp(total / t / newDgain, minGain, maxGain);
++
++		newDgain = std::clamp(total / (t * g), 1.0, maxDigitalGain_);
++		newTime = t;
++		newGain = g;
+ 	}
+ 
+-	for (unsigned int i = 0; i < histogramSize; i++) {
+-		unsigned int idx = (i - (i / yHistValsPerBinMod)) / yHistValsPerBin;
+-		exposureBins[idx] += histogram[blackLevelHistIdx + i];
++	const utils::Duration newValue = newTime * newGain * newDgain;
++	const utils::Duration oldValue = agc.exposure * lineDuration * agc.again * agc.dgain;
++	const double change = std::abs(std::log2(newValue / oldValue));
++
++	agc.converging = change > 0.1;
++
++	/* While the autofocus searches, a steady exposure gives steadier sharpness. */
++	if (context.activeState.af.scanning && change < kScanHoldStops) {
++		sendLatest();
++		return;
+ 	}
+ 
+-	for (unsigned int i = 0; i < kExposureBinsCount; i++) {
+-		LOG(IPASoftExposure, Debug) << i << ": " << exposureBins[i];
+-		denom += exposureBins[i];
+-		num += exposureBins[i] * (i + 1);
++	/* Tiny steps aren't worth a settling wait. */
++	if (change > 0.02) {
++		setExposure(context, newTime, newGain, newDgain);
++		lastChangeFrame_ = frame;
+ 	}
++	sendLatest();
+ 
+-	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
+-	updateExposure(context, frameContext, exposureMSV);
++	LOG(IPASoftExposure, Debug)
++		<< "Frame exposure " << exposureTime << " x " << analogueGain
++		<< ", luminance " << estimateLuminance(1.0)
++		<< " (target " << effectiveYTarget() << ") -> "
++		<< agc.exposure << " lines x " << agc.again << " x " << agc.dgain
++		<< ", vblank " << agc.vblank;
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
+index 112d9f5..dbdcf2e 100644
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -7,25 +7,89 @@
+ 
+ #pragma once
+ 
++#include <map>
++#include <vector>
++
++#include <libcamera/base/utils.h>
++
++#include <libcamera/control_ids.h>
++
++#include <libipa/agc_mean_luminance.h>
++#include <libipa/lux.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+ 
+ namespace ipa::soft::algorithms {
+ 
+-class Agc : public Algorithm
++class Agc : public Algorithm, public AgcMeanLuminance
+ {
+ public:
+ 	Agc();
+ 	~Agc() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
++	double estimateLuminance(double gain) const override;
++	int parseMeteringModes(const ValueNode &tuningData);
++	std::vector<double> meteringWeights(const IPAContext &context) const;
++	int32_t vblankFor(const IPAContext &context, int32_t exposure) const;
++	void setExposure(IPAContext &context, utils::Duration exposureTime,
++			 double gain, double dgain);
++	void fillMetadata(const IPAContext &context, const IPAFrameContext &frameContext,
++			  ControlList &metadata);
++
++	/* Controls. */
++	bool autoExposure_ = true;
++	bool autoGain_ = true;
++	utils::Duration manualExposureTime_;
++	double manualGain_ = 1.0;
++	double exposureValue_ = 0.0;
++	controls::AeMeteringModeEnum meteringMode_ = controls::MeteringCentreWeighted;
++	controls::AeConstraintModeEnum constraintMode_ = controls::ConstraintNormal;
++	controls::AeExposureModeEnum exposureMode_ = controls::ExposureNormal;
++	controls::AeFlickerModeEnum flickerMode_ = controls::FlickerManual;
++	utils::Duration flickerPeriod_;
++	utils::Duration minFrameDuration_;
++	utils::Duration maxFrameDuration_;
++	bool frameDurationSet_ = false;
++
++	/* Tuning. */
++	std::map<int32_t, std::vector<double>> meteringModes_;
++	Lux lux_;
++	bool luxValid_ = false;
++	double maxDigitalGain_ = 4.0;
++	utils::Duration defaultMinFrameDuration_;
++	utils::Duration defaultMaxFrameDuration_;
++
++	/* Session. */
++	utils::Duration minExposureTime_;
++	utils::Duration maxExposureTime_;
++	double minGain_ = 1.0;
++	double maxGain_ = 1.0;
++
++	/* Frame of the last exposure change. */
++	uint32_t lastChangeFrame_ = 0;
++
++	/* Exposure (time x gain) of the last session, kept over a restart. */
++	utils::Duration lastExposureValue_;
++
++	/* Per statistics: zone luminances and their weights. */
++	std::vector<double> zoneY_;
++	std::vector<double> weights_;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
+index 05155c8..a297db5 100644
+--- a/src/ipa/simple/algorithms/awb.cpp
++++ b/src/ipa/simple/algorithms/awb.cpp
+@@ -1,21 +1,55 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ /*
+- * Copyright (C) 2024-2026 Red Hat Inc.
++ * Copyright (C) 2024, Red Hat Inc.
+  *
+- * Auto white balance
++ * White balance
++ *
++ * Grey search along the sensor's colour temperature curve, with priors by
++ * scene brightness (the approach of the Raspberry Pi and rkisp1 Bayesian AWB,
++ * on the software ISP's zone statistics):
++ *
++ * - the curve gives, for each colour temperature, the raw R/G and B/G of a
++ *   grey surface lit by it (ctCurve in the tuning file); when the module's
++ *   factory white balance reference is known (Otp), the curve is moved to pass
++ *   through it at calibrationCt, which corrects for this unit's sensor;
++ * - every zone neither clipped nor too dark is placed on the curve (its
++ *   nearest point) and kept as possibly grey if it lies within greyThreshold
++ *   of it; the colour temperature is the most likely one among those zones,
++ *   weighted by a prior that depends on the estimated lux (daylight is likely
++ *   in a bright scene, lamps in a dim one);
++ * - the white point may leave the curve a little (transverse), for lights
++ *   greener or more magenta than a black body (fluorescent tubes, LEDs);
++ * - with too few grey zones the average of all zones is used, projected
++ *   onto the curve, so a scene of one colour cannot turn the picture its
++ *   complement;
++ * - AwbMode limits the search to a range of temperatures; manual white
++ *   balance (AwbEnable false) takes ColourGains, or ColourTemperature on the
++ *   curve; AwbLocked keeps the current gains.
++ *
++ *   - Awb:
++ *       ctCurve: [ ct, r/g, b/g, ... ]
++ *       calibrationCt: 5000
++ *       greyThreshold: 0.08
++ *       transverseNeg: 0.04
++ *       transversePos: 0.04
++ *       speed: 0.25
++ *       priors:
++ *         - lux: 0
++ *           prior: [ ct, weight, ... ]
+  */
+ 
+ #include "awb.h"
+ 
++#include <algorithm>
++#include <array>
++#include <cmath>
+ #include <numeric>
+-#include <stdint.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/control_ids.h>
+ 
+-#include "libipa/colours.h"
+-#include "simple/ipa_context.h"
++#include "../zones.h"
+ 
+ namespace libcamera {
+ 
+@@ -23,19 +57,260 @@ LOG_DEFINE_CATEGORY(IPASoftAwb)
+ 
+ namespace ipa::soft::algorithms {
+ 
+-int Awb::configure(IPAContext &context,
+-		   [[maybe_unused]] const IPAConfigInfo &configInfo)
++namespace {
++
++template<typename T>
++typename std::vector<T>::const_iterator nearestSample(const std::vector<T> &samples,
++						      double lr, double lb)
+ {
+-	auto &gains = context.activeState.awb.gains;
+-	gains = { { 1.0, 1.0, 1.0 } };
++	return std::min_element(samples.begin(), samples.end(),
++				[&](const T &a, const T &b) {
++					const double da = (a.lr - lr) * (a.lr - lr) + (a.lb - lb) * (a.lb - lb);
++					const double db = (b.lr - lr) * (b.lr - lr) + (b.lb - lb) * (b.lb - lb);
++					return da < db;
++				});
++}
++
++/* The curve and the likelihood are sampled every this many mired. */
++constexpr double kMiredStep = 2.0;
++/* Width of a zone's vote along the curve, mired. */
++constexpr double kMiredSigma = 12.0;
++/* Zones within this many mired of the most likely temperature refine it. */
++constexpr double kMiredWindow = 30.0;
++/* Below this share of the weight in grey zones, all zones are averaged. */
++constexpr double kMinGreyShare = 0.05;
++/* Statistics at the start that converge at once. */
++constexpr unsigned int kStartupFrames = 3;
++
++/* A curve close to most Sony sensors', for want of a better one. */
++const std::vector<double> kDefaultCurve = {
++	2000, 1.179, 0.197,
++	2360, 0.978, 0.268,
++	2875, 0.812, 0.363,
++	3635, 0.691, 0.484,
++	4660, 0.574, 0.588,
++	5579, 0.525, 0.636,
++	6125, 0.509, 0.657,
++	6671, 0.499, 0.679,
++	7217, 0.491, 0.701,
++	10000, 0.464, 0.780,
++};
++
++} /* namespace */
++
++int Awb::parseCurve(const IPAContext &context, const ValueNode &tuningData)
++{
++	std::vector<double> values = tuningData["ctCurve"].get<std::vector<double>>()
++					     .value_or(kDefaultCurve);
++	if (values.size() < 6 || values.size() % 3) {
++		LOG(IPASoftAwb, Error) << "ctCurve needs triplets of ct, r/g, b/g";
++		return -EINVAL;
++	}
++
++	curve_.clear();
++	for (unsigned int i = 0; i < values.size(); i += 3) {
++		if (values[i] <= 0 || values[i + 1] <= 0 || values[i + 2] <= 0) {
++			LOG(IPASoftAwb, Error) << "ctCurve values must be positive";
++			return -EINVAL;
++		}
++		curve_.push_back({ 1e6 / values[i], std::log(values[i + 1]),
++				   std::log(values[i + 2]) });
++	}
++	std::sort(curve_.begin(), curve_.end(),
++		  [](const CurvePoint &a, const CurvePoint &b) { return a.mired < b.mired; });
++
++	/* This unit's grey under the calibration light moves the curve. */
++	const auto &cal = context.calibration.whiteBalance;
++	if (cal) {
++		const double ct = tuningData["calibrationCt"].get<double>(5000.0);
++		const CurvePoint p = curveAt(1e6 / ct);
++		const double dr = std::log(cal->rg) - p.lr;
++		const double db = std::log(cal->bg) - p.lb;
++
++		/* More than this is another module, not a unit's spread. */
++		if (std::abs(dr) < 0.4 && std::abs(db) < 0.4) {
++			for (CurvePoint &q : curve_) {
++				q.lr += dr;
++				q.lb += db;
++			}
++			LOG(IPASoftAwb, Info)
++				<< "Colour temperature curve moved by the module's"
++				<< " calibration: R/G x" << std::exp(dr)
++				<< ", B/G x" << std::exp(db);
++		} else {
++			LOG(IPASoftAwb, Warning)
++				<< "Module white balance calibration far from the"
++				<< " curve, not used";
++		}
++	}
++
++	return 0;
++}
++
++int Awb::init(IPAContext &context, const ValueNode &tuningData)
++{
++	int ret = parseCurve(context, tuningData);
++	if (ret)
++		return ret;
++
++	greyThreshold_ = std::clamp(tuningData["greyThreshold"].get<double>(0.08), 0.01, 0.5);
++	transverseNeg_ = std::clamp(tuningData["transverseNeg"].get<double>(0.04), 0.0, 0.3);
++	transversePos_ = std::clamp(tuningData["transversePos"].get<double>(0.04), 0.0, 0.3);
++	speed_ = std::clamp(tuningData["speed"].get<double>(0.25), 0.02, 1.0);
++	minZoneLevel_ = std::clamp(tuningData["minZoneLevel"].get<double>(0.02), 0.0, 0.5);
++
++	const ValueNode &priors = tuningData["priors"];
++	if (priors.isList()) {
++		for (const auto &p : priors.asList()) {
++			auto lux = p["lux"].get<double>();
++			auto prior = p["prior"].get<Pwl>();
++			if (!lux || !prior) {
++				LOG(IPASoftAwb, Error) << "Priors need lux and prior";
++				return -EINVAL;
++			}
++			priors_[*lux] = std::move(*prior);
++		}
++	}
++	if (priors_.empty()) {
++		/* Lamps likely in the dark, daylight in a bright scene. */
++		using P = Pwl::Point;
++		priors_[0] = Pwl({ P({ 2000, 0.6 }), P({ 2800, 1.0 }), P({ 4500, 1.0 }),
++				   P({ 6500, 0.7 }), P({ 10000, 0.4 }) });
++		priors_[800] = Pwl({ P({ 2000, 0.5 }), P({ 3000, 1.0 }), P({ 6500, 1.0 }),
++				     P({ 10000, 0.6 }) });
++		priors_[5000] = Pwl({ P({ 2000, 0.2 }), P({ 4000, 0.6 }), P({ 5000, 1.0 }),
++				      P({ 7500, 1.0 }), P({ 10000, 0.7 }) });
++	}
++
++	namespace c = controls;
++	modes_ = {
++		{ c::AwbAuto, { 2000, 10000 } },
++		{ c::AwbIncandescent, { 2500, 3200 } },
++		{ c::AwbTungsten, { 3000, 3600 } },
++		{ c::AwbFluorescent, { 3800, 4800 } },
++		{ c::AwbIndoor, { 3000, 5500 } },
++		{ c::AwbDaylight, { 5000, 6500 } },
++		{ c::AwbCloudy, { 6500, 8000 } },
++	};
++
++	std::vector<ControlValue> modes;
++	for (const auto &[mode, range] : modes_)
++		modes.push_back(ControlValue(mode));
++
++	context.ctrlMap[&c::AwbEnable] = ControlInfo(false, true, true);
++	context.ctrlMap[&c::AwbLocked] = ControlInfo(false, true, false);
++	context.ctrlMap[&c::AwbMode] = ControlInfo(modes, ControlValue(c::AwbAuto));
++	/* Red and blue gains, used while AwbEnable is false. */
++	context.ctrlMap[&c::ColourGains] = ControlInfo(0.0f, 16.0f);
++	/* Kelvin on the curve, used while AwbEnable is false. */
++	context.ctrlMap[&c::ColourTemperature] = ControlInfo(2000, 10000, 5000);
++
++	return 0;
++}
++
++int Awb::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	/* The white point of the last session, or 5000 K: a restart keeps it. */
++	setGains(context, mired_, transverse_);
++	frames_ = converged_ ? kStartupFrames : 0;
+ 
+ 	return 0;
+ }
+ 
+-void Awb::prepare(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext,
+-		  DebayerParams *params)
++Awb::CurvePoint Awb::curveAt(double mired) const
++{
++	if (mired <= curve_.front().mired)
++		return curve_.front();
++	if (mired >= curve_.back().mired)
++		return curve_.back();
++
++	auto hi = std::upper_bound(curve_.begin(), curve_.end(), mired,
++				   [](double m, const CurvePoint &p) { return m < p.mired; });
++	auto lo = hi - 1;
++	const double t = (mired - lo->mired) / (hi->mired - lo->mired);
++
++	return { mired, lo->lr + (hi->lr - lo->lr) * t, lo->lb + (hi->lb - lo->lb) * t };
++}
++
++/* Gains for a point on the curve, moved by transverse across it. */
++RGB<float> Awb::gainsFor(double mired, double transverse) const
++{
++	const CurvePoint p = curveAt(mired);
++	const CurvePoint a = curveAt(mired - kMiredStep);
++	const CurvePoint b = curveAt(mired + kMiredStep);
++
++	/* Unit normal of the curve. */
++	double tr = b.lr - a.lr, tb = b.lb - a.lb;
++	const double len = std::hypot(tr, tb);
++	double nr = 0.0, nb = 0.0;
++	if (len > 0) {
++		nr = -tb / len;
++		nb = tr / len;
++	}
++
++	const double lr = p.lr + nr * transverse;
++	const double lb = p.lb + nb * transverse;
++
++	return RGB<float>({ static_cast<float>(std::exp(-lr)), 1.0f,
++			    static_cast<float>(std::exp(-lb)) });
++}
++
++double Awb::priorAt(double mired, double lux) const
++{
++	const double ct = 1e6 / mired;
++
++	auto hi = priors_.lower_bound(lux);
++	if (hi == priors_.begin())
++		return hi->second.eval(ct);
++	if (hi == priors_.end())
++		return std::prev(hi)->second.eval(ct);
++
++	auto lo = std::prev(hi);
++	const double t = (lux - lo->first) / (hi->first - lo->first);
++
++	return lo->second.eval(ct) * (1 - t) + hi->second.eval(ct) * t;
++}
++
++void Awb::setGains(IPAContext &context, double mired, double transverse)
++{
++	context.activeState.awb.gains = gainsFor(mired, transverse);
++	context.activeState.awb.temperatureK = std::lround(1e6 / mired);
++}
++
++void Awb::queueRequest([[maybe_unused]] IPAContext &context,
++		       [[maybe_unused]] const uint32_t frame,
++		       [[maybe_unused]] IPAFrameContext &frameContext,
++		       const ControlList &controls)
++{
++	const auto &enable = controls.get(controls::AwbEnable);
++	if (enable)
++		enabled_ = *enable;
++
++	const auto &locked = controls.get(controls::AwbLocked);
++	if (locked)
++		locked_ = *locked;
++
++	const auto &mode = controls.get(controls::AwbMode);
++	if (mode && modes_.count(*mode))
++		mode_ = *mode;
++
++	/* Whichever of ColourGains and ColourTemperature came last wins. */
++	const auto &gains = controls.get(controls::ColourGains);
++	if (gains) {
++		manualGains_ = RGB<float>({ std::max((*gains)[0], 0.1f), 1.0f,
++					    std::max((*gains)[1], 0.1f) });
++		manualMired_.reset();
++	}
++
++	const auto &temperature = controls.get(controls::ColourTemperature);
++	if (temperature) {
++		manualMired_ = 1e6 / std::clamp(*temperature, 2000, 10000);
++		manualGains_.reset();
++	}
++}
++
++void Awb::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		  IPAFrameContext &frameContext, DebayerParams *params)
+ {
+ 	auto &gains = context.activeState.awb.gains;
+ 
+@@ -43,54 +318,147 @@ void Awb::prepare(IPAContext &context,
+ 	params->gains = gains;
+ }
+ 
+-void Awb::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext,
+-		  const SwIspStats *stats,
++void Awb::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		  IPAFrameContext &frameContext, const SwIspStats *stats,
+ 		  ControlList &metadata)
+ {
+-	const SwIspStats::Histogram &histogram = stats->yHistogram;
+-	const uint8_t blackLevel = context.activeState.blc.level;
++	metadata.set(controls::ColourGains, { frameContext.gains.r(), frameContext.gains.b() });
++	metadata.set(controls::ColourTemperature,
++		     static_cast<int32_t>(context.activeState.awb.temperatureK));
++	metadata.set(controls::AwbEnable, enabled_);
++	metadata.set(controls::AwbLocked, locked_);
++	metadata.set(controls::AwbMode, mode_);
++
++	if (!enabled_) {
++		/* Manual white balance: the application's gains, or its temperature. */
++		if (manualGains_) {
++			context.activeState.awb.gains = *manualGains_;
++		} else if (manualMired_) {
++			mired_ = *manualMired_;
++			transverse_ = 0.0;
++			setGains(context, mired_, transverse_);
++		}
++		return;
++	}
++
++	if (locked_ || !stats->valid)
++		return;
++
++	const std::array<ZoneMeans, kZones> zones = zoneMeans(context, stats);
++	const auto [ctMin, ctMax] = modes_.at(mode_);
++	const double miredMin = std::max(1e6 / ctMax, curve_.front().mired);
++	const double miredMax = std::min(1e6 / ctMin, curve_.back().mired);
++
++	/* The curve sampled densely, for each zone's nearest point. */
++	std::vector<CurvePoint> samples;
++	for (double m = curve_.front().mired; m <= curve_.back().mired; m += kMiredStep)
++		samples.push_back(curveAt(m));
++
++	struct Vote {
++		double mired;
++		double transverse;
++		double weight;
++	};
++	std::vector<Vote> grey;
++	double totalWeight = 0.0, greyWeight = 0.0;
++	RGB<double> sum({ 0.0, 0.0, 0.0 });
++
++	for (const ZoneMeans &z : zones) {
++		if (!z.count || z.saturated > 0.2 || z.rgb.g() < minZoneLevel_ ||
++		    z.rgb.g() > 0.95 || z.rgb.r() <= 0 || z.rgb.b() <= 0)
++			continue;
++
++		/* Brighter zones are less noisy, and more what the scene is. */
++		const double w = z.count * (1.0 - z.saturated) * std::sqrt(z.rgb.g());
++		const double lr = std::log(z.rgb.r() / z.rgb.g());
++		const double lb = std::log(z.rgb.b() / z.rgb.g());
++
++		totalWeight += w;
++		sum += z.rgb * w;
++
++		auto nearest = nearestSample(samples, lr, lb);
++		const double d = std::hypot(nearest->lr - lr, nearest->lb - lb);
++		if (d > greyThreshold_)
++			continue;
+ 
+-	metadata.set(controls::ColourGains, { frameContext.gains.r(),
+-					      frameContext.gains.b() });
++		/* Which side of the curve: the sign of the normal component. */
++		const CurvePoint a = curveAt(nearest->mired - kMiredStep);
++		const CurvePoint b = curveAt(nearest->mired + kMiredStep);
++		const double side = (b.lr - a.lr) * (lb - nearest->lb) -
++				    (b.lb - a.lb) * (lr - nearest->lr);
+ 
+-	if (!stats->valid)
++		grey.push_back({ nearest->mired, side >= 0 ? d : -d, w });
++		greyWeight += w;
++	}
++
++	if (totalWeight <= 0)
+ 		return;
+ 
+-	/*
+-	 * Black level must be subtracted to get the correct AWB ratios, they
+-	 * would be off if they were computed from the whole brightness range
+-	 * rather than from the sensor range.
+-	 */
+-	const uint64_t nPixels = std::accumulate(
+-		histogram.begin(), histogram.end(), uint64_t(0));
+-	const uint64_t offset = blackLevel * nPixels;
+-	const uint64_t minValid = 1;
+-	/*
+-	 * Make sure the sums are at least minValid, while preventing unsigned
+-	 * integer underflow.
+-	 */
+-	const RGB<uint64_t> sum = stats->sum_.max(offset + minValid) - offset;
+-
+-	/*
+-	 * Calculate red and blue gains for AWB.
+-	 * Clamp max gain at 4.0, this also avoids 0 division.
+-	 */
+-	auto &gains = context.activeState.awb.gains;
+-	gains = { {
+-		sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r(),
+-		1.0,
+-		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
+-	} };
++	double targetMired, targetTransverse = 0.0;
++	const double lux = context.activeState.lux.lux;
++
++	if (greyWeight >= kMinGreyShare * totalWeight) {
++		/* The most likely temperature: grey zones' votes times the prior. */
++		/* A Gaussian vote, tabulated by the distance in steps. */
++		constexpr int kKernel = static_cast<int>(3 * kMiredSigma / kMiredStep);
++		std::array<double, kKernel + 1> kernel;
++		for (int i = 0; i <= kKernel; i++) {
++			const double x = i * kMiredStep / kMiredSigma;
++			kernel[i] = std::exp(-0.5 * x * x);
++		}
++
++		double best = -1.0, bestMired = mired_;
++		for (double m = miredMin; m <= miredMax; m += kMiredStep) {
++			double likelihood = 0.0;
++			for (const Vote &v : grey) {
++				const int i = std::lround(std::abs(m - v.mired) / kMiredStep);
++				if (i <= kKernel)
++					likelihood += v.weight * kernel[i];
++			}
++
++			const double posterior = likelihood * priorAt(m, lux);
++			if (posterior > best) {
++				best = posterior;
++				bestMired = m;
++			}
++		}
++
++		/* Refined by the zones that voted for it. */
++		double wSum = 0.0, mSum = 0.0, tSum = 0.0;
++		for (const Vote &v : grey) {
++			if (std::abs(v.mired - bestMired) > kMiredWindow)
++				continue;
++			wSum += v.weight;
++			mSum += v.weight * v.mired;
++			tSum += v.weight * v.transverse;
++		}
++
++		targetMired = wSum > 0 ? mSum / wSum : bestMired;
++		targetTransverse = wSum > 0 ? tSum / wSum : 0.0;
++	} else {
++		/* Hardly anything grey: the average of everything, on the curve. */
++		const double lr = std::log(std::max(sum.r(), 1e-9) / std::max(sum.g(), 1e-9));
++		const double lb = std::log(std::max(sum.b(), 1e-9) / std::max(sum.g(), 1e-9));
++		targetMired = nearestSample(samples, lr, lb)->mired;
++	}
++
++	targetMired = std::clamp(targetMired, miredMin, miredMax);
++	targetTransverse = std::clamp(targetTransverse, -transverseNeg_, transversePos_);
++
++	const double speed = frames_ < kStartupFrames ? 1.0 : speed_;
++	mired_ += (targetMired - mired_) * speed;
++	transverse_ += (targetTransverse - transverse_) * speed;
++	frames_++;
++	converged_ = true;
+ 
+-	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
+-	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
+-	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
++	setGains(context, mired_, transverse_);
+ 
+ 	LOG(IPASoftAwb, Debug)
+-		<< "gain R/B: " << gains << "; temperature: "
+-		<< context.activeState.awb.temperatureK;
++		<< "Grey zones " << grey.size() << " ("
++		<< (totalWeight > 0 ? 100 * greyWeight / totalWeight : 0) << "% weight)"
++		<< ", target " << std::lround(1e6 / targetMired) << " K "
++		<< targetTransverse << ", now " << context.activeState.awb.temperatureK
++		<< " K, gains " << context.activeState.awb.gains;
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Awb, "Awb")
+diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
+index ad993f3..ea8b0cc 100644
+--- a/src/ipa/simple/algorithms/awb.h
++++ b/src/ipa/simple/algorithms/awb.h
+@@ -1,12 +1,19 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ /*
+- * Copyright (C) 2024-2025 Red Hat Inc.
++ * Copyright (C) 2024, Red Hat Inc.
+  *
+- * Auto white balance
++ * White balance
+  */
+ 
+ #pragma once
+ 
++#include <map>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include <libipa/pwl.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -19,16 +26,56 @@ public:
+ 	Awb() = default;
+ 	~Awb() = default;
+ 
++	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+-	void prepare(IPAContext &context,
+-		     const uint32_t frame,
++	void queueRequest(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext,
++			  const ControlList &controls) override;
++	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     DebayerParams *params) override;
+-	void process(IPAContext &context,
+-		     const uint32_t frame,
++	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+ 		     ControlList &metadata) override;
++
++private:
++	/* A point of the colour temperature curve, in log chromaticity. */
++	struct CurvePoint {
++		double mired;
++		double lr; /* ln(R/G) of grey */
++		double lb; /* ln(B/G) of grey */
++	};
++
++	int parseCurve(const IPAContext &context, const ValueNode &tuningData);
++	CurvePoint curveAt(double mired) const;
++	RGB<float> gainsFor(double mired, double transverse) const;
++	double priorAt(double mired, double lux) const;
++	void setGains(IPAContext &context, double mired, double transverse);
++
++	/* Tuning. */
++	std::vector<CurvePoint> curve_;
++	double transverseMax_ = 0.12;
++	double transverseNeg_ = 0.04;
++	double transversePos_ = 0.04;
++	double greyThreshold_ = 0.08;
++	double speed_ = 0.25;
++	double minZoneLevel_ = 0.02;
++	std::map<double, Pwl> priors_;
++	std::map<int32_t, std::pair<double, double>> modes_;
++
++	/* Controls. */
++	bool enabled_ = true;
++	bool locked_ = false;
++	int32_t mode_ = 0;
++	std::optional<RGB<float>> manualGains_;
++	std::optional<double> manualMired_;
++
++	/* State: kept over a camera restart. */
++	double mired_ = 1e6 / 5000;
++	double transverse_ = 0.0;
++	bool converged_ = false;
++	unsigned int frames_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/ccm.cpp b/src/ipa/simple/algorithms/ccm.cpp
+index ace9c35..b711e80 100644
+--- a/src/ipa/simple/algorithms/ccm.cpp
++++ b/src/ipa/simple/algorithms/ccm.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "ccm.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -38,6 +40,9 @@ int Ccm::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
+ 
+ 	context.ccmEnabled = true;
+ 
++	if (tuningData.contains("lowLightSaturation"))
++		lowLightSaturation_ = tuningData["lowLightSaturation"].get<Pwl>();
++
+ 	return 0;
+ }
+ 
+@@ -53,9 +58,26 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		lastCt_ = ct;
+ 	}
+ 
+-	context.activeState.combinedMatrix =
+-		currentCcm_.value() * context.activeState.combinedMatrix;
+-	frameContext.ccm = currentCcm_.value();
++	Matrix<float, 3, 3> ccm = currentCcm_.value();
++
++	if (lowLightSaturation_) {
++		const double gain = std::max(context.activeState.agc.again, 1.0) *
++				    std::max(context.activeState.agc.dgain, 1.0);
++		const float sat = std::clamp(lowLightSaturation_->eval(gain), 0.0, 1.0);
++
++		if (sat < 0.999f) {
++			/* Towards grey of the same luminance. */
++			const float y[3] = { 0.299f, 0.587f, 0.114f };
++			Matrix<float, 3, 3> m;
++			for (unsigned int i = 0; i < 3; i++)
++				for (unsigned int j = 0; j < 3; j++)
++					m[i][j] = (1 - sat) * y[j] + (i == j ? sat : 0.0f);
++			ccm = m * ccm;
++		}
++	}
++
++	context.activeState.combinedMatrix = ccm * context.activeState.combinedMatrix;
++	frameContext.ccm = ccm;
+ }
+ 
+ void Ccm::process([[maybe_unused]] IPAContext &context,
+diff --git a/src/ipa/simple/algorithms/ccm.h b/src/ipa/simple/algorithms/ccm.h
+index b20a7da..ac3e275 100644
+--- a/src/ipa/simple/algorithms/ccm.h
++++ b/src/ipa/simple/algorithms/ccm.h
+@@ -12,6 +12,7 @@
+ #include "libcamera/internal/matrix.h"
+ 
+ #include <libipa/interpolator.h>
++#include <libipa/pwl.h>
+ 
+ #include "algorithm.h"
+ 
+@@ -39,6 +40,8 @@ private:
+ 	unsigned int lastCt_;
+ 	Interpolator<Matrix<float, 3, 3>> ccm_;
+ 	std::optional<Matrix<float, 3, 3>> currentCcm_;
++	/* Saturation by total gain: chroma noise is the worst noise in the dark. */
++	std::optional<Pwl> lowLightSaturation_;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/lsc.cpp b/src/ipa/simple/algorithms/lsc.cpp
+new file mode 100644
+index 0000000..eb43f91
+--- /dev/null
++++ b/src/ipa/simple/algorithms/lsc.cpp
+@@ -0,0 +1,202 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Lens shading correction for the software ISP
++ *
++ * The lens lets less light reach the corners of the sensor than its centre,
++ * and not equally for all colours. The module's factory calibration (see
++ * Otp) measures this on a grid over the pixel array; this algorithm maps that
++ * grid onto the sensor mode's field of view and has the debayering multiply
++ * the raw values by its inverse.
++ *
++ * Correcting all of the brightness falloff multiplies the noise of the corners
++ * by as much (about 4x on the IMX582), which shows in low light: the luminance
++ * part is corrected by a strength that drops with the gain (luminanceStrength,
++ * a function of the total gain), the colour part always in full.
++ *
++ *   - Lsc:
++ *       luminanceStrength: [ 1.0, 0.9, 8.0, 0.7, 32.0, 0.5 ]
++ *       maxGain: 4.0
++ */
++
++#include "lsc.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <libcamera/base/log.h>
++
++#include "../zones.h"
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(IPASoftLsc)
++
++namespace ipa::soft::algorithms {
++
++int Lsc::init(IPAContext &context, const ValueNode &tuningData)
++{
++	luminanceStrength_ = tuningData["luminanceStrength"].get<Pwl>(Pwl({ Pwl::Point({ 1.0, 0.85 }), Pwl::Point({ 2.0, 0.85 }) }));
++	maxGain_ = std::clamp(tuningData["maxGain"].get<double>(4.0), 1.0, 16.0);
++
++	enabled_ = context.calibration.shading.has_value();
++	if (!enabled_)
++		LOG(IPASoftLsc, Info) << "No lens shading calibration, not corrected";
++
++	return 0;
++}
++
++/* Bilinear sample of the calibration grid at u, v (0..1 over the pixel array). */
++std::array<float, 4> Lsc::sample(const ModuleCalibration::Shading &shading,
++				 double u, double v) const
++{
++	const double fx = std::clamp(u, 0.0, 1.0) * (shading.width - 1);
++	const double fy = std::clamp(v, 0.0, 1.0) * (shading.height - 1);
++	const unsigned int x = std::min<unsigned int>(fx, shading.width - 2);
++	const unsigned int y = std::min<unsigned int>(fy, shading.height - 2);
++	const double tx = fx - x, ty = fy - y;
++
++	auto at = [&](unsigned int i, unsigned int j) -> const std::array<float, 4> & {
++		return shading.gains[j * shading.width + i];
++	};
++
++	std::array<float, 4> result;
++	for (unsigned int c = 0; c < 4; c++)
++		result[c] = (at(x, y)[c] * (1 - tx) + at(x + 1, y)[c] * tx) * (1 - ty) +
++			    (at(x, y + 1)[c] * (1 - tx) + at(x + 1, y + 1)[c] * tx) * ty;
++
++	return result;
++}
++
++int Lsc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	context.activeState.lsc.enabled = false;
++	strength_ = -1.0;
++
++	if (!enabled_)
++		return 0;
++
++	const ModuleCalibration::Shading &shading = *context.calibration.shading;
++	const IPACameraSensorInfo &info = context.sensorInfo;
++
++	/*
++	 * The mode's image is the analogue crop of the pixel array, scaled
++	 * (binned) to the output size. Without the sizes, take the image for
++	 * the whole array.
++	 */
++	const Size array = info.activeAreaSize.isNull() ? info.outputSize : info.activeAreaSize;
++	Rectangle crop = info.analogCrop.isNull() ? Rectangle(array) : info.analogCrop;
++	if (array.isNull() || crop.isNull() || info.outputSize.isNull()) {
++		LOG(IPASoftLsc, Warning) << "No sensor geometry, not corrected";
++		return 0;
++	}
++
++	/*
++	 * Some drivers give the whole array as the crop of every mode. A crop
++	 * of another shape than the output can't be scaled to it: take the
++	 * centre of that shape instead (modes are cropped about the centre).
++	 */
++	const double cropAspect = static_cast<double>(crop.width) / crop.height;
++	const double outAspect = static_cast<double>(info.outputSize.width) /
++				 info.outputSize.height;
++	if (std::abs(cropAspect / outAspect - 1.0) > 0.02) {
++		Rectangle centred = crop;
++		if (cropAspect > outAspect)
++			centred.width = std::lround(crop.height * outAspect);
++		else
++			centred.height = std::lround(crop.width / outAspect);
++		centred.x = crop.x + (crop.width - centred.width) / 2;
++		centred.y = crop.y + (crop.height - centred.height) / 2;
++
++		LOG(IPASoftLsc, Debug)
++			<< "Crop " << crop << " not of the output's shape "
++			<< info.outputSize << ", taking " << centred;
++		crop = centred;
++	}
++
++	auto toArray = [&](double x, double y) -> std::pair<double, double> {
++		return { (crop.x + x * crop.width) / array.width,
++			 (crop.y + y * crop.height) / array.height };
++	};
++
++	constexpr unsigned int gw = DebayerParams::kLscGridWidth;
++	constexpr unsigned int gh = DebayerParams::kLscGridHeight;
++
++	falloff_.resize(gw * gh);
++	for (unsigned int j = 0; j < gh; j++) {
++		for (unsigned int i = 0; i < gw; i++) {
++			auto [u, v] = toArray(static_cast<double>(i) / (gw - 1),
++					      static_cast<double>(j) / (gh - 1));
++			falloff_[j * gw + i] = sample(shading, u, v);
++		}
++	}
++
++	/* The zone centres, for statistics gathered before the correction. */
++	for (unsigned int j = 0; j < SwIspStats::kZonesY; j++) {
++		for (unsigned int i = 0; i < SwIspStats::kZonesX; i++) {
++			auto [u, v] = toArray((i + 0.5) / SwIspStats::kZonesX,
++					      (j + 0.5) / SwIspStats::kZonesY);
++			std::array<float, 4> f = sample(shading, u, v);
++			float g = (f[1] + f[2]) / 2;
++
++			context.activeState.lsc.zoneGains[j * SwIspStats::kZonesX + i] =
++				RGB<float>({ 1 / f[0], 1 / g, 1 / f[3] });
++		}
++	}
++
++	context.activeState.lsc.enabled = true;
++
++	LOG(IPASoftLsc, Debug)
++		<< "Shading mapped to the crop " << crop << " of " << array
++		<< ", corner falloff " << falloff_[0][1];
++
++	return 0;
++}
++
++/*
++ * The gains for a luminance strength: the green falloff corrected by its
++ * power strength, red and blue by as much as green plus their own difference
++ * to it in full.
++ */
++void Lsc::fillGrid(DebayerParams *params, double strength)
++{
++	for (unsigned int i = 0; i < falloff_.size(); i++) {
++		const std::array<float, 4> &f = falloff_[i];
++		const double green = (f[1] + f[2]) / 2;
++		const double luma = std::pow(1.0 / green, strength);
++		const std::array<double, 4> gains = {
++			luma * green / f[0],
++			luma * green / f[1],
++			luma * green / f[2],
++			luma * green / f[3],
++		};
++
++		for (unsigned int c = 0; c < 4; c++)
++			params->lscGains[i][c] =
++				std::lround(std::clamp(gains[c], 0.25, maxGain_) * 1024);
++	}
++
++	strength_ = strength;
++}
++
++void Lsc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		  [[maybe_unused]] IPAFrameContext &frameContext,
++		  DebayerParams *params)
++{
++	params->lscEnabled = context.activeState.lsc.enabled;
++	if (!params->lscEnabled)
++		return;
++
++	const double gain = std::max(context.activeState.agc.again, 1.0) *
++			    std::max(context.activeState.agc.dgain, 1.0);
++	const double strength = std::clamp(luminanceStrength_.eval(gain), 0.0, 1.0);
++
++	/* The grid is recomputed only when the strength changed noticeably. */
++	if (std::abs(strength - strength_) >= 0.02)
++		fillGrid(params, strength);
++}
++
++REGISTER_IPA_ALGORITHM(Lsc, "Lsc")
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/lsc.h b/src/ipa/simple/algorithms/lsc.h
+new file mode 100644
+index 0000000..5909378
+--- /dev/null
++++ b/src/ipa/simple/algorithms/lsc.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Lens shading correction for the software ISP
++ */
++
++#pragma once
++
++#include <array>
++#include <vector>
++
++#include <libipa/pwl.h>
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++class Lsc : public Algorithm
++{
++public:
++	Lsc() = default;
++	~Lsc() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
++
++private:
++	std::array<float, 4> sample(const ModuleCalibration::Shading &shading,
++				    double u, double v) const;
++	void fillGrid(DebayerParams *params, double strength);
++
++	Pwl luminanceStrength_;
++	double maxGain_ = 4.0;
++	bool enabled_ = false;
++
++	/* Falloff (light relative to the brightest, R Gr Gb B) at each node. */
++	std::vector<std::array<float, 4>> falloff_;
++	double strength_ = -1.0;
++};
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
+index 73c6372..10a5487 100644
+--- a/src/ipa/simple/algorithms/meson.build
++++ b/src/ipa/simple/algorithms/meson.build
+@@ -2,8 +2,11 @@
+ 
+ soft_simple_ipa_algorithms = files([
+     'adjust.cpp',
++    'af.cpp',
+     'awb.cpp',
+     'agc.cpp',
+     'blc.cpp',
+     'ccm.cpp',
++    'lsc.cpp',
++    'otp.cpp',
+ ])
+diff --git a/src/ipa/simple/algorithms/otp.cpp b/src/ipa/simple/algorithms/otp.cpp
+new file mode 100644
+index 0000000..ca6f0bd
+--- /dev/null
++++ b/src/ipa/simple/algorithms/otp.cpp
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Camera module calibration from its EEPROM
++ *
++ * Camera modules are calibrated at the factory and the results stored in an
++ * EEPROM on the module: the lens shading, a white balance reference and the
++ * lens positions focused at infinity and at the macro distance. This algorithm
++ * reads them for the others (Lsc, Awb, Af) to use; it has no part in the
++ * processing of frames.
++ *
++ * The layout is the one of the module's maker, given in the tuning file:
++ *
++ *   - Otp:
++ *       path: /sys/bus/nvmem/devices/2-00502/nvmem
++ *       # Each section: a flag byte (1 = valid), the data, and at the
++ *       # checksum offset (sum of the data % 255) + 1.
++ *       whiteBalance: { flag: 0x10, start: 0x11, end: 0x1d, checksum: 0x1f }
++ *       shading: { flag: 0x20, start: 0x21, end: 0x709, checksum: 0x70f,
++ *                  width: 17, height: 13, max: 1023 }
++ *       focus: { flag: 0x710, start: 0x711, end: 0x715, checksum: 0x71f }
++ *
++ * The white balance data is R/Gr, B/Gr and Gb/Gr times 1024 (16 bits each, big
++ * endian); the shading data, per grid point (row by row), R, Gr, Gb and B
++ * relative to the brightest point (max), 16 bits each; the focus data the
++ * macro code then the infinity code, 16 bits each.
++ */
++
++#include "otp.h"
++
++#include <algorithm>
++#include <fstream>
++#include <iterator>
++#include <numeric>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(IPASoftOtp)
++
++namespace ipa::soft::algorithms {
++
++unsigned int Otp::be16(const std::vector<uint8_t> &data, unsigned int offset) const
++{
++	return data[offset] << 8 | data[offset + 1];
++}
++
++bool Otp::sectionValid(const std::vector<uint8_t> &data, const Section &section,
++		       const char *name) const
++{
++	if (section.end <= section.start || section.end > data.size() ||
++	    section.flag >= data.size() || section.checksum >= data.size()) {
++		LOG(IPASoftOtp, Warning) << name << ": outside of the EEPROM";
++		return false;
++	}
++
++	if (data[section.flag] != 1) {
++		LOG(IPASoftOtp, Info) << name << ": not calibrated";
++		return false;
++	}
++
++	unsigned int sum = std::accumulate(data.begin() + section.start,
++					   data.begin() + section.end, 0u);
++	if (sum % 255 + 1 != data[section.checksum]) {
++		LOG(IPASoftOtp, Warning) << name << ": bad checksum";
++		return false;
++	}
++
++	return true;
++}
++
++int Otp::init(IPAContext &context, const ValueNode &tuningData)
++{
++	const std::string path = tuningData["path"].get<std::string>("");
++	if (path.empty())
++		return 0;
++
++	std::ifstream file(path, std::ios::binary);
++	std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)),
++				  std::istreambuf_iterator<char>());
++	if (data.empty()) {
++		/* Not fatal: everything works without, only less well. */
++		LOG(IPASoftOtp, Warning)
++			<< "Cannot read the module calibration from " << path
++			<< " (is it readable for this user?)";
++		return 0;
++	}
++
++	auto section = [&](const ValueNode &node) -> std::optional<Section> {
++		if (!node.isDictionary())
++			return std::nullopt;
++
++		return Section{
++			node["flag"].get<uint32_t>(0),
++			node["start"].get<uint32_t>(0),
++			node["end"].get<uint32_t>(0),
++			node["checksum"].get<uint32_t>(0),
++		};
++	};
++
++	ModuleCalibration &cal = context.calibration;
++
++	if (auto wb = section(tuningData["whiteBalance"]);
++	    wb && sectionValid(data, *wb, "white balance")) {
++		float rg = be16(data, wb->start) / 1024.0f;
++		float bg = be16(data, wb->start + 2) / 1024.0f;
++
++		if (rg > 0.1f && rg < 4.0f && bg > 0.1f && bg < 4.0f) {
++			cal.whiteBalance = ModuleCalibration::WhiteBalance{ rg, bg };
++			LOG(IPASoftOtp, Info)
++				<< "White balance reference R/G " << rg << ", B/G " << bg;
++		}
++	}
++
++	const ValueNode &shadingNode = tuningData["shading"];
++	if (auto sh = section(shadingNode);
++	    sh && sectionValid(data, *sh, "lens shading")) {
++		const unsigned int w = shadingNode["width"].get<uint32_t>(0);
++		const unsigned int h = shadingNode["height"].get<uint32_t>(0);
++		const float max = shadingNode["max"].get<float>(1023.0f);
++
++		if (w >= 2 && h >= 2 && sh->start + w * h * 8 <= sh->end) {
++			ModuleCalibration::Shading shading{ w, h, {} };
++			bool valid = true;
++
++			shading.gains.resize(w * h);
++			for (unsigned int i = 0; i < w * h && valid; i++) {
++				for (unsigned int c = 0; c < 4; c++) {
++					unsigned int v = be16(data, sh->start + i * 8 + c * 2);
++
++					/* A falloff to less than 1/16th is no lens. */
++					if (v < max / 16 || v > max * 1.05f)
++						valid = false;
++					shading.gains[i][c] = v / max;
++				}
++			}
++
++			if (valid) {
++				cal.shading = std::move(shading);
++				LOG(IPASoftOtp, Info)
++					<< "Lens shading " << w << "x" << h << ", corner "
++					<< cal.shading->gains[0][1] << " of the brightest";
++			} else {
++				LOG(IPASoftOtp, Warning) << "Lens shading: values out of range";
++			}
++		}
++	}
++
++	if (auto af = section(tuningData["focus"]);
++	    af && sectionValid(data, *af, "focus")) {
++		int32_t macro = be16(data, af->start);
++		int32_t infinity = be16(data, af->start + 2);
++
++		if (macro > infinity) {
++			cal.focus = ModuleCalibration::Focus{ infinity, macro };
++			LOG(IPASoftOtp, Info)
++				<< "Lens at infinity " << infinity << ", macro " << macro;
++		}
++	}
++
++	return 0;
++}
++
++REGISTER_IPA_ALGORITHM(Otp, "Otp")
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/otp.h b/src/ipa/simple/algorithms/otp.h
+new file mode 100644
+index 0000000..0035cdc
+--- /dev/null
++++ b/src/ipa/simple/algorithms/otp.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Camera module calibration from its EEPROM
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <string>
++#include <vector>
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++class Otp : public Algorithm
++{
++public:
++	Otp() = default;
++	~Otp() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++
++private:
++	struct Section {
++		unsigned int flag;
++		unsigned int start;
++		unsigned int end;
++		unsigned int checksum;
++	};
++
++	bool sectionValid(const std::vector<uint8_t> &data, const Section &section,
++			  const char *name) const;
++	unsigned int be16(const std::vector<uint8_t> &data, unsigned int offset) const;
++};
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/data/uncalibrated.yaml b/src/ipa/simple/data/uncalibrated.yaml
+index fc90ca5..ce0d4b2 100644
+--- a/src/ipa/simple/data/uncalibrated.yaml
++++ b/src/ipa/simple/data/uncalibrated.yaml
+@@ -16,4 +16,6 @@ algorithms:
+   #                0, 0, 1]
+   - Adjust:
+   - Agc:
++  # Contrast detection autofocus, does nothing without a focus lens.
++  - Af:
+ ...
+diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
+index 8ccfacb..8874a33 100644
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -10,8 +10,12 @@
+ #include <array>
+ #include <optional>
+ #include <stdint.h>
++#include <vector>
++
++#include <libcamera/base/utils.h>
+ 
+ #include <libcamera/controls.h>
++#include <libcamera/geometry.h>
+ 
+ #include "libcamera/internal/matrix.h"
+ #include "libcamera/internal/vector.h"
+@@ -22,17 +26,69 @@
+ 
+ namespace libcamera {
+ 
++namespace ipa {
++class CameraSensorHelper;
++}
++
+ namespace ipa::soft {
+ 
++/*
++ * Factory calibration of the camera module, read from its EEPROM by the Otp
++ * algorithm. Each part is present only when it was found and checked.
++ */
++struct ModuleCalibration {
++	/* Lens shading: a grid over the whole pixel array, R Gr Gb B, 1.0 = brightest. */
++	struct Shading {
++		unsigned int width;
++		unsigned int height;
++		std::vector<std::array<float, 4>> gains;
++	};
++	std::optional<Shading> shading;
++
++	/* Raw R/G and B/G of a grey card under the module maker's light. */
++	struct WhiteBalance {
++		float rg;
++		float bg;
++	};
++	std::optional<WhiteBalance> whiteBalance;
++
++	/* Lens codes focused at infinity and at the macro distance. */
++	struct Focus {
++		int32_t infinity;
++		int32_t macro;
++	};
++	std::optional<Focus> focus;
++};
++
++/* A rectangle of statistics zones. */
++struct ZoneRect {
++	unsigned int x;
++	unsigned int y;
++	unsigned int width;
++	unsigned int height;
++};
++
+ struct IPASessionConfiguration {
+ 	struct {
+ 		int32_t exposureMin, exposureMax;
+ 		double againMin, againMax, again10, againMinStep;
+ 		utils::Duration lineDuration;
+ 	} agc;
++	struct {
++		/*
++		 * The sensor's vertical blanking: the frame is outputHeight +
++		 * vblank lines, the exposure at most the frame less margin lines.
++		 */
++		bool present;
++		int32_t min, max, def;
++		int32_t margin;
++	} vblank;
+ 	struct {
+ 		std::optional<uint8_t> level;
+ 	} black;
++	struct {
++		int32_t min, max, def;
++	} focus;
+ };
+ 
+ struct IPAActiveState {
+@@ -40,6 +96,12 @@ struct IPAActiveState {
+ 		int32_t exposure;
+ 		double again;
+ 		bool valid;
++		/* Gain the debayering applies on top of the sensor's. */
++		double dgain;
++		/* Vertical blanking going with the exposure. */
++		int32_t vblank;
++		/* True while the regulation is still converging. */
++		bool converging;
+ 	} agc;
+ 
+ 	struct {
+@@ -53,8 +115,31 @@ struct IPAActiveState {
+ 		unsigned int temperatureK;
+ 	} awb;
+ 
++	struct {
++		double lux;
++	} lux;
++
++	struct {
++		/*
++		 * Shading gains (R, G, B) at the centre of each statistics zone,
++		 * for statistics gathered before the correction.
++		 */
++		bool enabled;
++		std::array<RGB<float>, 16 * 12> zoneGains;
++	} lsc;
++
+ 	Matrix<float, 3, 3> combinedMatrix;
+ 
++	struct {
++		/* Lens position the AF algorithm wants, applied by the IPA. */
++		int32_t position;
++		bool changed;
++		/* True while the lens is searching (the exposure holds still). */
++		bool scanning;
++		/* The zones focused on, when the application chose them. */
++		std::optional<ZoneRect> window;
++	} af;
++
+ 	struct {
+ 		float gamma;
+ 		/* 0..2 range, 1.0 = normal */
+@@ -69,9 +154,11 @@ struct IPAFrameContext : public FrameContext {
+ 	struct {
+ 		int32_t exposure;
+ 		double gain;
++		int32_t vblank;
+ 	} sensor;
+ 
+ 	RGB<float> gains;
++	double dgain;
+ 
+ 	float gamma;
+ 	std::optional<float> contrast;
+@@ -90,6 +177,9 @@ struct IPAContext {
+ 	FCQueue<IPAFrameContext> frameContexts;
+ 	ControlInfoMap::Map ctrlMap;
+ 	bool ccmEnabled = false;
++
++	const CameraSensorHelper *camHelper = nullptr;
++	ModuleCalibration calibration;
+ };
+ 
+ } /* namespace ipa::soft */
+diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
+index 629e1a3..27e1751 100644
+--- a/src/ipa/simple/soft_simple.cpp
++++ b/src/ipa/simple/soft_simple.cpp
+@@ -105,6 +105,7 @@ int IPASoftSimple::init(const IPASettings &settings,
+ 			<< "Failed to create camera sensor helper for "
+ 			<< settings.sensorModel;
+ 	}
++	context_.camHelper = camHelper_.get();
+ 
+ 	context_.sensorInfo = sensorInfo;
+ 
+@@ -206,6 +207,16 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 	const ControlInfo &exposureInfo = sensorInfoMap_.find(V4L2_CID_EXPOSURE)->second;
+ 	const ControlInfo &gainInfo = sensorInfoMap_.find(V4L2_CID_ANALOGUE_GAIN)->second;
+ 
++	/* The configured sensor mode, if the pipeline handler gave it. */
++	if (configInfo.sensorInfo.pixelRate && configInfo.sensorInfo.minLineLength)
++		context_.sensorInfo = configInfo.sensorInfo;
++
++	LOG(IPASoft, Debug)
++		<< "Sensor mode " << context_.sensorInfo.outputSize << " of "
++		<< context_.sensorInfo.analogCrop << ", line "
++		<< context_.sensorInfo.minLineLength << " px at "
++		<< context_.sensorInfo.pixelRate << " Hz";
++
+ 	/* Clear the IPA context before the streaming session. */
+ 	context_.configuration = {};
+ 	context_.activeState = {};
+@@ -249,6 +260,35 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+ 		context_.configuration.agc.againMinStep = 1.0;
+ 	}
+ 
++	/*
++	 * The vertical blanking makes room for exposures longer than the mode's
++	 * default frame: the exposure is limited to the frame less a margin,
++	 * found from the limit at the default blanking.
++	 */
++	const auto vblankIt = sensorInfoMap_.find(V4L2_CID_VBLANK);
++	if (vblankIt != sensorInfoMap_.end()) {
++		auto &vblank = context_.configuration.vblank;
++		const int32_t height = context_.sensorInfo.outputSize.height;
++
++		vblank.min = vblankIt->second.min().get<int32_t>();
++		vblank.max = vblankIt->second.max().get<int32_t>();
++		vblank.def = vblankIt->second.def().get<int32_t>();
++		vblank.margin = height + vblank.def - context_.configuration.agc.exposureMax;
++		vblank.present = vblank.max > vblank.def && vblank.margin >= 0 &&
++				 vblank.margin < height / 4;
++		if (vblank.present)
++			context_.configuration.agc.exposureMax = height + vblank.max - vblank.margin;
++
++		LOG(IPASoft, Debug)
++			<< "Vertical blanking " << vblank.min << "-" << vblank.max
++			<< " (default " << vblank.def << "), exposure margin "
++			<< vblank.margin << (vblank.present ? "" : ", not used");
++	}
++
++	context_.configuration.focus.min = configInfo.focusMin;
++	context_.configuration.focus.max = configInfo.focusMax;
++	context_.configuration.focus.def = configInfo.focusDefault;
++
+ 	for (const auto &algo : algorithms()) {
+ 		int ret = algo->configure(context_, configInfo);
+ 		if (ret)
+@@ -299,18 +339,42 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 				 [[maybe_unused]] const uint32_t bufferId,
+ 				 const ControlList &sensorControls)
+ {
++	/*
++	 * Statistics of a stream that was stopped can arrive with empty sensor controls
++	 * (for example after the camera size changed): reading them would abort, so skip.
++	 */
++	const ControlValue &expCtrl = sensorControls.get(V4L2_CID_EXPOSURE);
++	const ControlValue &gainCtrl = sensorControls.get(V4L2_CID_ANALOGUE_GAIN);
++	if (expCtrl.isNone() || gainCtrl.isNone() ||
++	    expCtrl.type() != ControlTypeInteger32 ||
++	    gainCtrl.type() != ControlTypeInteger32) {
++		LOG(IPASoft, Warning) << "Control(s) missing or of unexpected type for frame "
++				      << frame << " (" << static_cast<int>(expCtrl.type()) << ", "
++				      << static_cast<int>(gainCtrl.type()) << "), ignoring";
++		return;
++	}
++
+ 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+ 
+ 	frameContext.sensor.exposure =
+ 		sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
+ 	int32_t again = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
+ 	frameContext.sensor.gain = camHelper_ ? camHelper_->gain(again) : again;
++	const ControlValue &vblankCtrl = sensorControls.get(V4L2_CID_VBLANK);
++	frameContext.sensor.vblank = vblankCtrl.type() == ControlTypeInteger32
++				   ? vblankCtrl.get<int32_t>()
++				   : context_.configuration.vblank.def;
+ 
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+ 	metadataReady.emit(frame, metadata);
+ 
++	if (context_.activeState.af.changed) {
++		context_.activeState.af.changed = false;
++		setFocusPosition.emit(context_.activeState.af.position);
++	}
++
+ 	/* Sanity check */
+ 	if (!sensorControls.contains(V4L2_CID_EXPOSURE) ||
+ 	    !sensorControls.contains(V4L2_CID_ANALOGUE_GAIN)) {
+@@ -320,6 +384,9 @@ void IPASoftSimple::processStats(const uint32_t frame,
+ 
+ 	ControlList ctrls(sensorInfoMap_);
+ 
++	if (context_.configuration.vblank.present)
++		ctrls.set(V4L2_CID_VBLANK, context_.activeState.agc.vblank);
++
+ 	auto &againNew = frameContext.sensor.gain;
+ 	ctrls.set(V4L2_CID_EXPOSURE, frameContext.sensor.exposure);
+ 	ctrls.set(V4L2_CID_ANALOGUE_GAIN,
+diff --git a/src/ipa/simple/zones.h b/src/ipa/simple/zones.h
+new file mode 100644
+index 0000000..25b666c
+--- /dev/null
++++ b/src/ipa/simple/zones.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Zone statistics of the software ISP, as the algorithms use them
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++
++#include "libcamera/internal/software_isp/swisp_stats.h"
++#include "libcamera/internal/vector.h"
++
++#include "ipa_context.h"
++
++namespace libcamera {
++
++namespace ipa::soft {
++
++static constexpr unsigned int kZones = SwIspStats::kZonesX * SwIspStats::kZonesY;
++
++struct ZoneMeans {
++	/* Mean of the samples without a clipped channel, 0..1 above black. */
++	RGB<double> rgb;
++	/* Samples, and the share of them with a clipped channel. */
++	unsigned int count;
++	double saturated;
++	/* Sharpness sums of the zone, by sample. */
++	double sharpH;
++	double sharpD;
++};
++
++/*
++ * The zone statistics without the black level, normalised to 0..1, and
++ * corrected for lens shading if the statistics weren't.
++ */
++inline std::array<ZoneMeans, kZones> zoneMeans(const IPAContext &context,
++					      const SwIspStats *stats)
++{
++	std::array<ZoneMeans, kZones> zones;
++	const double black = context.activeState.blc.level;
++	const double range = std::max(255.0 - black, 1.0);
++	const bool correct = context.activeState.lsc.enabled && !stats->lscApplied;
++
++	for (unsigned int i = 0; i < kZones; i++) {
++		const SwIspStats::Zone &z = stats->zones[i];
++		ZoneMeans &m = zones[i];
++		const unsigned int n = z.count - z.saturated;
++
++		m.count = z.count;
++		m.saturated = z.count ? static_cast<double>(z.saturated) / z.count : 0.0;
++		if (n) {
++			m.rgb = RGB<double>({ (static_cast<double>(z.r) / n - black) / range,
++					      (static_cast<double>(z.g) / (2 * n) - black) / range,
++					      (static_cast<double>(z.b) / n - black) / range });
++			m.rgb = m.rgb.max(0.0);
++		} else {
++			m.rgb = RGB<double>({ 0.0, 0.0, 0.0 });
++		}
++		m.sharpH = z.count ? static_cast<double>(z.sharpH) / z.count : 0.0;
++		m.sharpD = z.count ? static_cast<double>(z.sharpD) / z.count : 0.0;
++
++		if (correct) {
++			const RGB<float> &g = context.activeState.lsc.zoneGains[i];
++
++			m.rgb = m.rgb * RGB<double>({ g.r(), g.g(), g.b() });
++			m.sharpH *= g.g() * g.g();
++			m.sharpD *= g.g() * g.g();
++		}
++	}
++
++	return zones;
++}
++
++} /* namespace ipa::soft */
++
++} /* namespace libcamera */

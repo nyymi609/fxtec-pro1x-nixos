@@ -32,6 +32,7 @@ let
     "imx582-4x3" # the IMX582's whole array 4x4 binned: a fast 4:3 viewfinder
     "camera-eeprom" # the rear module's calibration EEPROM, for lens shading
     "dw9800-ramp" # the lens driver ramps large focus moves (no clack)
+    "camera-crop-default" # the default crop is the whole array: libcamera's active area, AfWindows
     "bt-le-conn-nodup" # Bluetooth LE connections the WCN3990's duplicates filter hid
     "ath-country-ie-no-ir" # a 5 GHz hotspot beside a 5 GHz Wi-Fi network
     "nfc" # the NFC controller (NXP NCI 2.0) on I2C1

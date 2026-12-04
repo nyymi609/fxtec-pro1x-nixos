@@ -1,0 +1,43 @@
+#!/bin/sh
+# pro1x-camera-open [--standby] — open the camera app quickly
+#
+#   pro1x-camera-open            show the camera: wake the instance waiting
+#                                in standby, else start the app
+#   pro1x-camera-open --standby  at login: start it hidden, if camera-standby?
+#                                is #t in config.scm (/etc/pro1x/camera.conf)
+#
+# In standby the app has no window, the camera closed, no accelerometer
+# claim and no timer: it used no CPU over 20 s on the phone (58 MB of
+# memory).  Woken by a D-Bus call, not by a second Python process, the
+# camera streamed after 1.0 s, against 2.8 s for a cold start (2026-11-17).
+# Closing it puts it back in standby; closing it over the lock screen ends
+# it, as before, and this loop starts a new hidden one (also after a crash),
+# once no instance holds the app's name on the bus, so none is ever shown
+# by accident (author, 2026-11-17).
+
+CAMERA_STANDBY=no
+[ -r /etc/pro1x/camera.conf ] && . /etc/pro1x/camera.conf
+
+running() {
+    gdbus call --session --dest org.freedesktop.DBus \
+          --object-path /org/freedesktop/DBus \
+          --method org.freedesktop.DBus.NameHasOwner org.pro1x.Camera \
+          2>/dev/null | grep -q true
+}
+
+if [ "${1:-}" = --standby ]; then
+    [ "$CAMERA_STANDBY" = yes ] || exit 0
+    while :; do
+        while running; do sleep 30; done
+        start=$(date +%s)
+        # Its output, for when something goes wrong; new at each start.
+        PRO1X_CAMERA_STANDBY=1 pro1x-camera-app \
+            > "${XDG_RUNTIME_DIR:-/tmp}/pro1x-camera.log" 2>&1
+        # Ended at once (no camera, an error): not in a tight loop.
+        if [ $(($(date +%s) - start)) -lt 10 ]; then sleep 60; else sleep 2; fi
+    done
+fi
+
+gdbus call --session --dest org.pro1x.Camera --object-path /org/pro1x/Camera \
+      --method org.freedesktop.Application.Activate '{}' >/dev/null 2>&1 ||
+    exec pro1x-camera-app

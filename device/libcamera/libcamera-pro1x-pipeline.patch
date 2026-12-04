@@ -1,0 +1,1635 @@
+Pro1X: soft ISP pipeline support for the pro1x IPA (libcamera 0.7.2)
+
+- statistics: a 16x12 zone grid (R, G, B of unclipped samples, clipped count,
+  two green sharpness bands), every frame, gathered before debayering so the
+  IPA's lens moves and exposure changes come a frame sooner;
+- lens shading correction in the CPU debayer, on the copied input lines,
+  from a grid in the debayer parameters;
+- the simple pipeline: VBLANK as a priority delayed control (exposures longer
+  than the mode's frame), the configured sensor mode passed to the IPA, the
+  focus lens driven by the IPA, delayed controls written at frame arrival when
+  the receiver has no frame start event, each frame's controls found by its
+  sensor sequence;
+- IMX582 and S5K4H7 sensor delays as measured on the Pro1X;
+- the GPU debayer: packed rows of a stride the GPU can't import taken
+  several at a time as RGBA texels (zero-copy instead of a texture upload
+  each frame), lens shading from a small texture, statistics of the region
+  the picture shows (they were of the input's top left corner);
+- from the earlier patches: 1912x1080 and 3992x3000 sizes, requests completed
+  on stop, stale statistics after a size change ignored.
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 6772b43..d5fc49a 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -10,6 +10,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <stdint.h>
+ 
+ #include "libcamera/internal/matrix.h"
+@@ -25,6 +26,17 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++
++	/* Lens shading correction grid, nodes spread evenly over the input image. */
++	static constexpr unsigned int kLscGridWidth = 17;
++	static constexpr unsigned int kLscGridHeight = 13;
++	/*
++	 * Gains of the Bayer channels R, Gr, Gb, B at each node (row by row),
++	 * 1024 = 1.0, applied to the raw values above the black level. Only CPU
++	 * debayering applies them.
++	 */
++	bool lscEnabled = false;
++	std::array<std::array<uint16_t, 4>, kLscGridWidth * kLscGridHeight> lscGains{};
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index 4f72dce..3ac4d5e 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -87,10 +87,12 @@ public:
+ 	Signal<uint32_t, uint32_t> ispStatsReady;
+ 	Signal<uint32_t, const ControlList &> metadataReady;
+ 	Signal<const ControlList &> setSensorControls;
++	Signal<int32_t> setFocusPosition;
+ 
+ private:
+ 	void saveIspParams();
+ 	void setSensorCtrls(const ControlList &sensorControls);
++	void setFocusPos(int32_t position);
+ 	void statsReady(uint32_t frame, uint32_t bufferId);
+ 	void inputReady(FrameBuffer *input);
+ 	void outputReady(FrameBuffer *output);
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index d9d0d9b..44d2ee2 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -43,6 +43,55 @@ struct SwIspStats {
+ 	 * \brief A histogram of luminance values of all the sampled pixels
+ 	 */
+ 	Histogram yHistogram;
++
++	/**
++	 * \brief Number of zones the image is divided into, horizontally
++	 */
++	static constexpr unsigned int kZonesX = 16;
++	/**
++	 * \brief Number of zones the image is divided into, vertically
++	 */
++	static constexpr unsigned int kZonesY = 12;
++
++	/**
++	 * \brief Statistics of one zone of the image
++	 *
++	 * All values are of the sampled 2x2 Bayer blocks in the zone, at 8 bits
++	 * (the black level not subtracted).
++	 */
++	struct Zone {
++		/** \brief Sum of red of the samples without a clipped channel */
++		uint32_t r;
++		/** \brief Sum of both greens of the samples without a clipped channel */
++		uint32_t g;
++		/** \brief Sum of blue of the samples without a clipped channel */
++		uint32_t b;
++		/** \brief Number of samples */
++		uint32_t count;
++		/** \brief Number of samples with a clipped channel */
++		uint32_t saturated;
++		/**
++		 * \brief Sum of squared differences of green between samples 4
++		 * pixels apart horizontally, beyond a noise threshold
++		 */
++		uint64_t sharpH;
++		/**
++		 * \brief Sum of squared differences between the two greens of a
++		 * sample (diagonal neighbours), beyond a noise threshold
++		 */
++		uint64_t sharpD;
++	};
++
++	/**
++	 * \brief Zone statistics, row by row
++	 */
++	std::array<Zone, kZonesX * kZonesY> zones;
++
++	/**
++	 * \brief True if the statistics were gathered after lens shading
++	 * correction
++	 */
++	bool lscApplied;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..24dc8f3 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -39,12 +39,12 @@ public:
+ 	~SwStatsCpu() = default;
+ 
+ 	/*
+-	 * The combination of pipeline + sensor delays means that
+-	 * exposure changes can take up to 3 frames to get applied,
+-	 * Run stats once every 4 frames to ensure any previous
+-	 * exposure changes have been applied.
++	 * The IPA gets the sensor controls each frame was taken with, so the
++	 * regulation stays stable with statistics of every frame, and the
++	 * autofocus gets a measurement as soon as the lens has settled. They
++	 * cost about 1% of a CPU at 1080p.
+ 	 */
+-	static constexpr uint32_t kStatPerNumFrames = 4;
++	static constexpr uint32_t kStatPerNumFrames = 1;
+ 
+ 	bool isValid() const { return sharedStats_.fd().isValid(); }
+ 
+@@ -67,7 +67,7 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
+-		(this->*stats0_)(src, stats_[statsBufferIndex]);
++		(this->*stats0_)(src, y, stats_[statsBufferIndex]);
+ 	}
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+@@ -79,28 +79,34 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
+-		(this->*stats2_)(src, stats_[statsBufferIndex]);
++		(this->*stats2_)(src, y, stats_[statsBufferIndex]);
+ 	}
+ 
++	/*
++	 * Whether the lines given to processLine0() and processLine2() have
++	 * been corrected for lens shading already (CPU debayering does so).
++	 */
++	void setLscApplied(bool applied) { lscApplied_ = applied; }
++
+ 	Signal<uint32_t, uint32_t> statsReady;
+ 
+ private:
+-	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], SwIspStats &stats);
++	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], unsigned int y, SwIspStats &stats);
+ 	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in);
+ 
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+ 	/* Bayer 8 bpp unpacked */
+-	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR8Line0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
+ 	/* Bayer 10 bpp unpacked */
+-	void statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR10Line0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
+ 	/* Bayer 12 bpp unpacked */
+-	void statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR12Line0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
+ 	/* Bayer 10 bpp packed */
+-	void statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats);
+-	void statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR10PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
++	void statsGBRG10PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
+ 	/* Bayer 12 bpp packed */
+-	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
+-	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR12PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
++	void statsGBRG12PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats);
+ 
+ 	void processBayerFrame2(MappedFrameBuffer &in);
+ 
+@@ -121,6 +127,11 @@ private:
+ 	unsigned int stride_;
+ 	unsigned int sumShift_;
+ 
++	/* Zone column of each sample in a line, zone row of each line. */
++	std::vector<uint8_t> zoneCol_;
++	std::vector<uint8_t> zoneRow_;
++	bool lscApplied_ = false;
++
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
+diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
+index 77328c5..3dc7667 100644
+--- a/include/libcamera/ipa/soft.mojom
++++ b/include/libcamera/ipa/soft.mojom
+@@ -10,6 +10,12 @@ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
+ 	libcamera.ControlInfoMap sensorControls;
++	/* The sensor mode configured (init() only had the default one). */
++	libcamera.IPACameraSensorInfo sensorInfo;
++	/* Range of the focus lens, both 0 when the sensor has no lens. */
++	int32 focusMin;
++	int32 focusMax;
++	int32 focusDefault;
+ };
+ 
+ interface IPASoftInterface {
+@@ -34,5 +40,6 @@ interface IPASoftInterface {
+ interface IPASoftEventInterface {
+ 	setSensorControls(libcamera.ControlList sensorControls);
+ 	setIspParams();
++	setFocusPosition(int32 position);
+ 	metadataReady(uint32 frame, libcamera.ControlList metadata);
+ };
+diff --git a/src/libcamera/egl.cpp b/src/libcamera/egl.cpp
+index 7ec7a65..407d907 100644
+--- a/src/libcamera/egl.cpp
++++ b/src/libcamera/egl.cpp
+@@ -183,7 +183,12 @@ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ 		drm_format = DRM_FORMAT_RG88;
+ 		break;
+ 	case GL_RGBA:
+-		drm_format = DRM_FORMAT_ARGB8888;
++		/*
++		 * Outputs are ARGB8888; inputs of raw bytes (folded rows) want
++		 * the texel's r..a to be the bytes in memory order, as an upload
++		 * gives them.
++		 */
++		drm_format = output ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_ABGR8888;
+ 		break;
+ 	default:
+ 		LOG(eGL, Error) << "unhandled GL format";
+@@ -209,7 +214,10 @@ int eGL::createDMABufTexture2D(eGLImage &eglImage, int fd, bool output)
+ 					      NULL, image_attrs);
+ 
+ 	if (image == EGL_NO_IMAGE_KHR) {
+-		LOG(eGL, Debug) << "eglCreateImageKHR fail";
++		LOG(eGL, Debug) << "eglCreateImageKHR fail: " << eglImage.width_ << "x"
++				<< eglImage.height_ << " stride " << eglImage.stride_
++				<< " fourcc 0x" << std::hex << drm_format
++				<< " error 0x" << eglGetError();
+ 		eglImage.dmabuf_import_failed_ = true;
+ 		return -ENODEV;
+ 	}
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e26f438..9692bd1 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -22,6 +22,7 @@
+ #include <vector>
+ 
+ #include <linux/media-bus-format.h>
++#include <linux/v4l2-controls.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -33,6 +34,7 @@
+ #include <libcamera/stream.h>
+ 
+ #include "libcamera/internal/camera.h"
++#include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_manager.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+@@ -198,6 +200,8 @@ struct SimpleFrameInfo {
+ 	Request *request;
+ 	bool metadataRequired;
+ 	bool metadataProcessed;
++	/* The sensor's sequence number of the frame, once captured. */
++	std::optional<uint32_t> sensorSequence;
+ };
+ 
+ class SimpleFrames
+@@ -206,6 +210,7 @@ public:
+ 	void create(Request *request, bool metadataRequested);
+ 	void destroy(uint32_t frame);
+ 	void clear();
++	std::vector<Request *> finishMetadata();
+ 
+ 	SimpleFrameInfo *find(uint32_t frame);
+ 
+@@ -230,6 +235,22 @@ void SimpleFrames::clear()
+ 	frameInfo_.clear();
+ }
+ 
++/*
++ * Mark the metadata of all pending frames as done and return their requests.
++ * Used when stopping, as no more metadata will arrive.
++ */
++std::vector<Request *> SimpleFrames::finishMetadata()
++{
++	std::vector<Request *> requests;
++
++	for (auto &[frame, info] : frameInfo_) {
++		info.metadataProcessed = true;
++		requests.push_back(info.request);
++	}
++
++	return requests;
++}
++
+ SimpleFrameInfo *SimpleFrames::find(uint32_t frame)
+ {
+ 	auto info = frameInfo_.find(frame);
+@@ -372,6 +393,7 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls);
++	void setFocusPosition(int32_t position);
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -570,6 +592,12 @@ SimpleCameraData::SimpleCameraData(SimplePipelineHandler *pipe,
+ 		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+ 		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
+ 	};
++	/*
++	 * The soft IPA lengthens the frame for long exposures: the blanking is
++	 * written before the exposure, which the new frame length limits.
++	 */
++	if (sensor_->controls().count(V4L2_CID_VBLANK))
++		params[V4L2_CID_VBLANK] = { delays.vblankDelay, true };
+ 	delayedCtrls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+ 	LOG(SimplePipeline, Debug)
+@@ -626,6 +654,7 @@ int SimpleCameraData::init()
+ 			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
+ 			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
+ 			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
++			swIsp_->setFocusPosition.connect(this, &SimpleCameraData::setFocusPosition);
+ 		}
+ 	}
+ 
+@@ -929,6 +958,14 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 	 */
+ 	Request *request = buffer->request();
+ 
++	/*
++	 * Without a frame start event, the end of a frame is taken for the
++	 * start of the next: the delayed controls are written then, so each
++	 * frame's controls stay known (the IPA's regulation relies on them).
++	 */
++	if (!frameStartEmitter_)
++		delayedCtrls_->applyControls(buffer->metadata().sequence + 1);
++
+ 	if (useConversion_ && !conversionQueue_.empty()) {
+ 		const std::map<const Stream *, FrameBuffer *> &outputs =
+ 			conversionQueue_.front().outputs;
+@@ -963,8 +1000,15 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			 * queueBuffers because unique_ptr's make buffer->request() invalid
+ 			 * already here.
+ 			 */
++		{
++			/* The sensor's controls of this frame are found by its sequence. */
++			SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++			if (info)
++				info->sensorSequence = buffer->metadata().sequence;
++
+ 			swIsp_->queueBuffers(request->sequence(), buffer,
+ 					     conversionQueue_.front().outputs);
++		}
+ 
+ 		conversionQueue_.pop();
+ 		return;
+@@ -977,6 +1021,13 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 
+ void SimpleCameraData::clearIncompleteRequests()
+ {
++	/*
++	 * Requests that were waiting for metadata from the software ISP
++	 * would never complete once it is stopped: finish them now.
++	 */
++	for (Request *request : frameInfo_.finishMetadata())
++		tryCompleteRequest(request);
++
+ 	while (!conversionQueue_.empty()) {
+ 		pipe()->cancelRequest(conversionQueue_.front().request);
+ 		conversionQueue_.pop();
+@@ -1026,8 +1077,14 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
+ {
+-	swIsp_->processStats(frame, bufferId,
+-			     delayedCtrls_->get(frame));
++	/*
++	 * The IPA counts requests, the delayed controls sensor frames: they
++	 * differ when the sensor started before the first request.
++	 */
++	SimpleFrameInfo *info = frameInfo_.find(frame);
++	uint32_t sequence = info && info->sensorSequence ? *info->sensorSequence : frame;
++
++	swIsp_->processStats(frame, bufferId, delayedCtrls_->get(sequence));
+ }
+ 
+ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata)
+@@ -1043,19 +1100,18 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
+ 
+ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
+ {
+-	delayedCtrls_->push(sensorControls);
+ 	/*
+-	 * Directly apply controls now if there is no frameStart signal.
+-	 *
+-	 * \todo Applying controls directly not only increases the risk of
+-	 * applying them to the wrong frame (or across a frame boundary),
+-	 * but it also bypasses delayedCtrls_, creating AGC regulation issues.
+-	 * Both problems should be fixed.
++	 * Written by the delayed controls at the start of a frame (or, without
++	 * a frame start event, at the end of the previous one).
+ 	 */
+-	if (!frameStartEmitter_) {
+-		ControlList ctrls(sensorControls);
+-		sensor_->setControls(&ctrls);
+-	}
++	delayedCtrls_->push(sensorControls);
++}
++
++void SimpleCameraData::setFocusPosition(int32_t position)
++{
++	CameraLens *lens = sensor_->focusLens();
++	if (lens)
++		lens->setFocusPosition(position);
+ }
+ 
+ /* Retrieve all source pads connected to a sink pad through active routes. */
+@@ -1605,6 +1661,20 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 	} else {
+ 		ipa::soft::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
++		if (data->sensor_->sensorInfo(&configInfo.sensorInfo))
++			LOG(SimplePipeline, Warning) << "No sensor information for the IPA";
++		configInfo.focusMin = 0;
++		configInfo.focusMax = 0;
++		configInfo.focusDefault = 0;
++		if (CameraLens *lens = data->sensor_->focusLens()) {
++			const ControlInfoMap &lensControls = lens->controls();
++			auto it = lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
++			if (it != lensControls.end()) {
++				configInfo.focusMin = it->second.min().get<int32_t>();
++				configInfo.focusMax = it->second.max().get<int32_t>();
++				configInfo.focusDefault = it->second.def().get<int32_t>();
++			}
++		}
+ 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
+ 	}
+ }
+@@ -1727,8 +1797,8 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 
+ 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
+ 
+-	data->frameInfo_.clear();
+ 	data->clearIncompleteRequests();
++	data->frameInfo_.clear();
+ 	data->conversionBuffers_.clear();
+ 
+ 	releasePipeline(data);
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 9aae4f0..de7c159 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -322,7 +322,18 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 		{ "imx582", {
+ 			.unitCellSize = { 800, 800 },
+ 			.testPatternModes = { },
+-			.sensorDelays = { },
++			/*
++			 * Measured on the Pro1X, whose CSI receiver has no frame
++			 * start event: the simple pipeline writes the controls when
++			 * the previous frame arrives, and they show in the next
++			 * frame or the one after (with less blanking).
++			 */
++			.sensorDelays = {
++				.exposureDelay = 1,
++				.gainDelay = 1,
++				.vblankDelay = 1,
++				.hblankDelay = 1
++			},
+ 		} },
+ 		{ "imx708", {
+ 			.unitCellSize = { 1400, 1400 },
+@@ -511,7 +522,13 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 		{ "s5k4h7", {
+ 			.unitCellSize = { 1000, 1000 },
+ 			.testPatternModes = { },
+-			.sensorDelays = { },
++			/* As the IMX582 on the Pro1X (same receiver, same measurement). */
++			.sensorDelays = {
++				.exposureDelay = 1,
++				.gainDelay = 1,
++				.vblankDelay = 1,
++				.hblankDelay = 1
++			},
+ 		} },
+ 		{ "vd55g1", {
+ 			.unitCellSize = { 2160, 2160 },
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index 0b641a5..5758118 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -71,6 +71,10 @@ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
+ 
++/* Lens shading gains (/4) over the input image, and whether to apply them. */
++uniform sampler2D lsc;
++uniform float lsc_on;
++
+ float apply_contrast(float value)
+ {
+ 	// Apply simple S-curve
+@@ -80,6 +84,22 @@ float apply_contrast(float value)
+ 		return 1.0 - 0.5 * pow((1.0 - value) / 0.5, contrastExp);
+ }
+ 
++#if defined(FOLD)
++/*
++ * Rows imported several at a time as RGBA texels: x raw rows per texture
++ * row, y bytes per raw row, z the texture's width in texels, w its height.
++ */
++uniform vec4 fold;
++
++/* Byte i of the texture row at v (its centre, on [0, 1]). */
++float fold_byte(float i, float v)
++{
++	float t = floor(i * 0.25);
++	vec4 texel = texture2D(tex_y, vec2((t + 0.5) / fold.z, v));
++	return dot(texel, vec4(equal(vec4(i - t * 4.0), vec4(0.0, 1.0, 2.0, 3.0))));
++}
++#endif
++
+ void main(void)
+ {
+ 	vec3 rgb;
+@@ -199,6 +219,31 @@ void main(void)
+ 	 *   patterns.z = (A0 + A1 + B0 + B1) / 4.0
+ 	 *   patterns.w = (D0 + D1 + D2 + D3) / 4.0
+ 	 */
++#if defined(FOLD)
++	/*
++	 * The three rows' texture rows and byte offsets in them, and the
++	 * three columns' bytes, once each for the nine fetches.
++	 */
++	vec3 rows = clamp(floor(vec3(ycoords[0], center_bytes.y, ycoords[1]) /
++				tex_step.y + 0.5), 0.0, fold.x * fold.w - 1.0);
++	vec3 group = floor(rows / fold.x);
++	vec3 base = (rows - group * fold.x) * fold.y;
++	vec3 v = (group + 0.5) / fold.w;
++	vec3 cols = clamp(floor(vec3(xcoords[0], center_bytes.x, xcoords[1]) /
++				tex_step.x + 0.5), 0.0, fold.y - 1.0);
++
++	float C = fold_byte(base.y + cols.y, v.y);
++	vec4 patterns = vec4(
++		fold_byte(base.x + cols.y, v.x),	/* A0: (0,-1) */
++		fold_byte(base.y + cols.x, v.y),	/* B0: (-1,0) */
++		fold_byte(base.x + cols.x, v.x),	/* D0: (-1,-1) */
++		fold_byte(base.x + cols.z, v.x));	/* D1: (1,-1) */
++	vec4 temp = vec4(
++		fold_byte(base.z + cols.y, v.z),	/* A1: (0,1) */
++		fold_byte(base.y + cols.z, v.y),	/* B1: (1,0) */
++		fold_byte(base.z + cols.z, v.z),	/* D3: (1,1) */
++		fold_byte(base.z + cols.x, v.z));	/* D2: (-1,1) */
++#else
+ 	#define fetch(x, y) texture2D(tex_y, vec2(x, y)).r
+ 
+ 	float C = texture2D(tex_y, center_bytes).r;
+@@ -212,6 +257,7 @@ void main(void)
+ 		fetch(xcoords[1], center_bytes.y),	/* B1: (1,0) */
+ 		fetch(xcoords[1], ycoords[1]),		/* D3: (1,1) */
+ 		fetch(xcoords[0], ycoords[1]));		/* D2: (-1,1) */
++#endif
+ 	patterns = (patterns + temp) * 0.5;
+ 		/* .x = (A0 + A1) / 2.0, .y = (B0 + B1) / 2.0 */
+ 		/* .z = (D0 + D3) / 2.0, .w = (D1 + D2) / 2.0 */
+@@ -232,6 +278,15 @@ void main(void)
+ 	 */
+ 	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
++	/*
++	 * Lens shading: the grid's nodes are at the corners of the image, the
++	 * texels' centres at half a texel in.
++	 */
++	if (lsc_on > 0.5) {
++		vec2 uv = (textureOut * vec2(16.0, 12.0) + 0.5) / vec2(17.0, 13.0);
++		rgb *= texture2D(lsc, uv).rgb * 4.0;
++	}
++
+ 	/* Apply AWB gains, and saturate each channel at sensor range */
+ 	rgb = clamp(rgb * awb, vec3(0.0), vec3(1.0));
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 49382b4..c78630c 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,6 +12,8 @@
+ #include "debayer_cpu.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <map>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <utility>
+@@ -63,6 +65,20 @@ private:
+ 	unsigned int lineBufferIndex_;
+ 	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
+ 	bool enableInputMemcpy_;
++	/* Start of the input buffer, the row of a copied line is found from it. */
++	const uint8_t *inputBase_ = nullptr;
++
++	/*
++	 * Lens shading gains of the columns, by row parity, built for a row
++	 * and used for the next few rows of the same parity (the gains change
++	 * slowly from row to row).
++	 */
++	static constexpr unsigned int kLscRowReuse = 4;
++	std::vector<uint16_t> lscRows_[2];
++	int lscRowOf_[2] = { -1000, -1000 };
++	unsigned int lscGeneration_ = 0;
++
++	void correctLine(uint8_t *buffer, const uint8_t *source);
+ };
+ 
+ /**
+@@ -118,6 +134,9 @@ DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats, const CameraManager &c
+ 	for (unsigned int i = 0; i < threads_.size(); i++)
+ 		threads_[i] = std::make_unique<DebayerCpuThread>(this, i, enableInputMemcpy);
+ 
++	/* Lens shading is corrected on the copies of the input lines. */
++	lscCopyEnabled_ = enableInputMemcpy;
++
+ 	LOG(Debayer, Debug) << "Thread count " << threadCount;
+ }
+ 
+@@ -696,6 +715,43 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	 */
+ 	params_.gamma = 1.0;
+ 
++	/* Lens shading correction: what the input lines look like. */
++	{
++		BayerFormat bayer = BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
++
++		lscPacking_ = LscPacking::None;
++		if (bayer.packing == BayerFormat::Packing::None && bayer.bitDepth == 8)
++			lscPacking_ = LscPacking::Bits8;
++		else if (bayer.packing == BayerFormat::Packing::None &&
++			 (bayer.bitDepth == 10 || bayer.bitDepth == 12))
++			lscPacking_ = LscPacking::Bits16;
++		else if (bayer.packing == BayerFormat::Packing::CSI2 && bayer.bitDepth == 10)
++			lscPacking_ = LscPacking::Csi2Bits10;
++		lscBits_ = bayer.bitDepth;
++
++		/* Channels R 0, Gr 1, Gb 2, B 3 at (even, even), (even, odd), ... */
++		static const std::map<BayerFormat::Order, std::array<uint8_t, 4>> orders = {
++			{ BayerFormat::RGGB, { 0, 1, 2, 3 } },
++			{ BayerFormat::GRBG, { 1, 0, 3, 2 } },
++			{ BayerFormat::GBRG, { 2, 3, 0, 1 } },
++			{ BayerFormat::BGGR, { 3, 2, 1, 0 } },
++		};
++		auto order = orders.find(bayer.order);
++		if (order == orders.end()) {
++			lscPacking_ = LscPacking::None;
++		} else {
++			for (unsigned int i = 0; i < 4; i++)
++				lscChannel_[i / 2][i % 2] = order->second[i];
++		}
++
++		lscInputSize_ = inputCfg.size;
++		lscGeneration_++;
++		const unsigned int w = std::max(inputCfg.size.width, 2u);
++		for (unsigned int i = 0; i < DebayerParams::kLscGridWidth; i++)
++			lscNodeX_[i] = i * (w - 1) / (DebayerParams::kLscGridWidth - 1);
++		lscEnabled_ = false;
++	}
++
+ 	window_.x = ((inputCfg.size.width - outputCfg.size.width) / 2) &
+ 		    ~(inputConfig_.patternSize.width - 1);
+ 	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
+@@ -787,6 +843,93 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ 	return std::make_tuple(stride, stride * size.height);
+ }
+ 
++/*
++ * Correct the lens shading of a copied line; source points to the line in the
++ * input buffer (at the debayer window's left edge).
++ */
++void DebayerCpuThread::correctLine(uint8_t *buffer, const uint8_t *source)
++{
++	if (!debayer_->lscEnabled_)
++		return;
++
++	const Debayer::DebayerInputConfig &inputConfig = debayer_->inputConfig_;
++	const int row = (source - inputBase_) / inputConfig.stride;
++	const int x0 = debayer_->window_.x - static_cast<int>(inputConfig.patternSize.width);
++	const int pixels = lineBufferLength_ * 8 / inputConfig.bpp;
++
++	/* New gains (or a new frame size): build the rows again. */
++	if (lscGeneration_ != debayer_->lscGeneration_) {
++		lscGeneration_ = debayer_->lscGeneration_;
++		lscRowOf_[0] = lscRowOf_[1] = -1000;
++	}
++
++	const unsigned int parity = row & 1;
++	if (std::abs(row - lscRowOf_[parity]) >= static_cast<int>(kLscRowReuse)) {
++		debayer_->lscGainRow(row, lscRows_[parity]);
++		lscRowOf_[parity] = row;
++	}
++
++	const uint16_t *gains = lscRows_[parity].data();
++	const int last = static_cast<int>(lscRows_[parity].size()) - 1;
++	const int black = debayer_->lscBlack_;
++
++	/* Only the image's columns; the padding keeps its values. */
++	const int first = std::max(0, -x0);
++	const int end = std::min(pixels, last + 1 - x0);
++
++	auto correct = [black](int v, int gain, int max) {
++		const int d = v - black;
++		if (d <= 0)
++			return v;
++		return std::min(black + ((d * gain + 512) >> 10), max);
++	};
++
++	switch (debayer_->lscPacking_) {
++	case DebayerCpu::LscPacking::Bits8:
++		for (int i = first; i < end; i++)
++			buffer[i] = correct(buffer[i], gains[x0 + i], 255);
++		break;
++
++	case DebayerCpu::LscPacking::Bits16: {
++		uint16_t *line16 = reinterpret_cast<uint16_t *>(buffer);
++		const int max = (1 << debayer_->lscBits_) - 1;
++
++		for (int i = first; i < end; i++)
++			line16[i] = correct(line16[i], gains[x0 + i], max);
++		break;
++	}
++
++	case DebayerCpu::LscPacking::Csi2Bits10: {
++		/*
++		 * 4 pixels in 5 bytes: their 8 high bits, then the 2 low bits of
++		 * each. Debayering and statistics use the high bits only, so
++		 * only those are corrected (black is at 8 bits here).
++		 */
++		const int black8 = black >> 2;
++		auto correct8 = [black8](int v, int gain) {
++			const int d = v - black8;
++			if (d <= 0)
++				return v;
++			return std::min(black8 + ((d * gain + 512) >> 10), 255);
++		};
++
++		for (int i = first & ~3; i + 3 < end; i += 4) {
++			uint8_t *p = buffer + i / 4 * 5;
++			const uint16_t *g = gains + x0 + i;
++
++			p[0] = correct8(p[0], g[0]);
++			p[1] = correct8(p[1], g[1]);
++			p[2] = correct8(p[2], g[2]);
++			p[3] = correct8(p[3], g[3]);
++		}
++		break;
++	}
++
++	case DebayerCpu::LscPacking::None:
++		break;
++	}
++}
++
+ void DebayerCpuThread::setupInputMemcpy(const uint8_t *linePointers[])
+ {
+ 	const unsigned int patternHeight = debayer_->inputConfig_.patternSize.height;
+@@ -798,6 +941,7 @@ void DebayerCpuThread::setupInputMemcpy(const uint8_t *linePointers[])
+ 		memcpy(lineBuffers_[i].data(),
+ 		       linePointers[i + 1] - lineBufferPadding_,
+ 		       lineBufferLength_);
++		correctLine(lineBuffers_[i].data(), linePointers[i + 1]);
+ 		linePointers[i + 1] = lineBuffers_[i].data() + lineBufferPadding_;
+ 	}
+ 
+@@ -826,6 +970,7 @@ void DebayerCpuThread::memcpyNextLine(const uint8_t *linePointers[])
+ 	memcpy(lineBuffers_[lineBufferIndex_].data(),
+ 	       linePointers[patternHeight] - lineBufferPadding_,
+ 	       lineBufferLength_);
++	correctLine(lineBuffers_[lineBufferIndex_].data(), linePointers[patternHeight]);
+ 	linePointers[patternHeight] = lineBuffers_[lineBufferIndex_].data() + lineBufferPadding_;
+ 
+ 	lineBufferIndex_ = (lineBufferIndex_ + 1) % (patternHeight + 1);
+@@ -841,6 +986,8 @@ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+ 	Rectangle &window = debayer_->window_;
+ 
++	inputBase_ = src;
++
+ 	/* Adjust src to top left corner of the window */
+ 	src += (window.y + yStart_) * debayer_->inputConfig_.stride +
+ 	       window.x * debayer_->inputConfig_.bpp / 8;
+@@ -895,7 +1042,8 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 	for (unsigned int y = yStart_; y < yEnd; y += 2) {
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
++		if (!debayer_->statsEarly_)
++			debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
+ 		debayer_->debayer0(dst, linePointers);
+ 		src += inputStride;
+ 		dst += outputStride;
+@@ -910,7 +1058,8 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 	if (window.y == 0 && yEnd_ == window.height) {
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->stats_->processLine0(frame, yEnd, linePointers, threadIndex_);
++		if (!debayer_->statsEarly_)
++			debayer_->stats_->processLine0(frame, yEnd, linePointers, threadIndex_);
+ 		debayer_->debayer0(dst, linePointers);
+ 		src += inputStride;
+ 		dst += outputStride;
+@@ -951,7 +1100,8 @@ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 	for (unsigned int y = yStart_; y < yEnd_; y += 4) {
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
++		if (!debayer_->statsEarly_)
++			debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
+ 		debayer_->debayer0(dst, linePointers);
+ 		src += inputStride;
+ 		dst += outputStride;
+@@ -964,7 +1114,8 @@ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->stats_->processLine2(frame, y, linePointers, threadIndex_);
++		if (!debayer_->statsEarly_)
++			debayer_->stats_->processLine2(frame, y, linePointers, threadIndex_);
+ 		debayer_->debayer2(dst, linePointers);
+ 		src += inputStride;
+ 		dst += outputStride;
+@@ -1065,6 +1216,77 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 	params_ = params;
+ }
+ 
++void DebayerCpu::updateLsc(const DebayerParams &params)
++{
++	const bool enable = params.lscEnabled && lscCopyEnabled_ &&
++			    lscPacking_ != LscPacking::None;
++
++	if (enable != lscEnabled_)
++		LOG(Debayer, Info) << "Lens shading correction "
++				   << (enable ? "on" : "off");
++
++	lscEnabled_ = enable;
++	stats_->setLscApplied(enable);
++	if (!enable)
++		return;
++
++	if (params.lscGains != lscGains_) {
++		lscGains_ = params.lscGains;
++		lscGeneration_++;
++	}
++	/* The black level at the raw values' bit depth. */
++	const unsigned int bits = lscPacking_ == LscPacking::Csi2Bits10 ? 10 : lscBits_;
++	lscBlack_ = std::lround(params.blackLevel.g() * ((1 << bits) - 1));
++}
++
++/*
++ * The lens shading gains (1024 = 1.0) of every column of an input row, for the
++ * row's two Bayer channels by column parity.
++ */
++void DebayerCpu::lscGainRow(unsigned int row, std::vector<uint16_t> &gains) const
++{
++	constexpr unsigned int gw = DebayerParams::kLscGridWidth;
++	constexpr unsigned int gh = DebayerParams::kLscGridHeight;
++
++	const unsigned int h = std::max(lscInputSize_.height, 2u);
++	row = std::min(row, h - 1);
++	const unsigned int pos = row * (gh - 1) * 256 / (h - 1);
++	const unsigned int j = std::min(pos / 256, gh - 2);
++	const unsigned int fy = pos - j * 256;
++
++	/* The gains of this row at the grid columns, for its two channels. */
++	const uint8_t *chan = lscChannel_[row & 1];
++	int32_t rowGains[2][gw];
++	for (unsigned int i = 0; i < gw; i++) {
++		for (unsigned int p = 0; p < 2; p++) {
++			const unsigned int c = chan[p];
++			const int32_t a = lscGains_[j * gw + i][c];
++			const int32_t b = lscGains_[(j + 1) * gw + i][c];
++
++			rowGains[p][i] = (a * (256 - fy) + b * fy + 128) >> 8;
++		}
++	}
++
++	/* Linear between the grid columns, 16 fractional bits. */
++	const unsigned int w = std::max(lscInputSize_.width, 2u);
++	gains.resize(w);
++	for (unsigned int i = 0; i + 1 < gw; i++) {
++		const unsigned int xs = lscNodeX_[i];
++		const unsigned int xe = i + 2 == gw ? w : lscNodeX_[i + 1];
++		const unsigned int span = std::max(lscNodeX_[i + 1] - xs, 1u);
++
++		for (unsigned int p = 0; p < 2; p++) {
++			const int32_t a = rowGains[p][i] << 16;
++			const int32_t step = ((rowGains[p][i + 1] << 16) - a) / static_cast<int32_t>(span);
++			unsigned int x = xs + ((xs & 1) != p);
++			int32_t g = a + step * static_cast<int32_t>(x - xs);
++
++			for (; x < xe; x += 2, g += 2 * step)
++				gains[x] = (g + 32768) >> 16;
++		}
++	}
++}
++
+ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, const DebayerParams &params)
+ {
+ 	bench_.startFrame();
+@@ -1074,6 +1296,7 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	dmaSyncBegin(dmaSyncers, input, output);
+ 
+ 	updateLookupTables(params);
++	updateLsc(params);
+ 
+ 	/* Copy metadata from the input buffer */
+ 	FrameMetadata &metadata = output->_d()->metadata();
+@@ -1091,6 +1314,32 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 
+ 	stats_->startFrame(frame);
+ 
++	/*
++	 * Statistics before debayering: they reach the IPA a frame time
++	 * earlier, so the lens moves and exposure changes happen sooner (the
++	 * next frames then aren't exposed during a lens move). From the raw
++	 * lines, before the lens shading correction.
++	 */
++	statsEarly_ = inputConfig_.patternSize.height == 2;
++	if (statsEarly_) {
++		if (frame % SwStatsCpu::kStatPerNumFrames == 0) {
++			const uint8_t *src = in.planes()[0].data() +
++					     window_.y * inputConfig_.stride +
++					     window_.x * inputConfig_.bpp / 8;
++			const uint8_t *linePointers[3];
++
++			for (unsigned int y = 0; y + 1 < window_.height; y += 2) {
++				linePointers[0] = nullptr;
++				linePointers[1] = src + y * inputConfig_.stride;
++				linePointers[2] = linePointers[1] + inputConfig_.stride;
++				stats_->processLine0(frame, y, linePointers);
++			}
++		}
++
++		stats_->setLscApplied(false);
++		stats_->finishFrame(frame, 0);
++	}
++
+ 	workPendingMutex_.lock();
+ 	workPending_ = (1 << threads_.size()) - 1;
+ 	workPendingMutex_.unlock();
+@@ -1119,7 +1368,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	 *
+ 	 * \todo Pass real bufferId once stats buffer passing is changed.
+ 	 */
+-	stats_->finishFrame(frame, 0);
++	if (!statsEarly_)
++		stats_->finishFrame(frame, 0);
+ 	outputBufferReady.emit(output);
+ 	inputBufferReady.emit(input);
+ }
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 5281c65..1f5c062 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -128,6 +128,8 @@ private:
+ 				bool ccmEnabled);
+ 	void updateGammaTable(const DebayerParams &params);
+ 	void updateLookupTables(const DebayerParams &params);
++	void updateLsc(const DebayerParams &params);
++	void lscGainRow(unsigned int row, std::vector<uint16_t> &gains) const;
+ 
+ 	static constexpr unsigned int kRGBLookupSize = 256;
+ 	static constexpr unsigned int kGammaLookupSize = 1024;
+@@ -149,6 +151,29 @@ private:
+ 	bool ccmEnabled_;
+ 	DebayerParams params_;
+ 
++	/* Lens shading correction, applied to the copied input lines. */
++	enum class LscPacking {
++		None,		/* Format not supported */
++		Bits8,		/* 8 bits per pixel */
++		Bits16,		/* 10 or 12 bits in 16 bit words */
++		Csi2Bits10,	/* CSI-2 packed 10 bits */
++	};
++	LscPacking lscPacking_ = LscPacking::None;
++	unsigned int lscBits_ = 8;
++	/* Bayer channel (0 R, 1 Gr, 2 Gb, 3 B) by line and column parity. */
++	uint8_t lscChannel_[2][2] = {};
++	Size lscInputSize_;
++	/* Input column of each grid column. */
++	std::array<unsigned int, DebayerParams::kLscGridWidth> lscNodeX_{};
++	/* Changes whenever the gains do, for the threads' cached rows. */
++	unsigned int lscGeneration_ = 0;
++	bool lscEnabled_ = false;
++	/* Statistics gathered before debayering rather than along. */
++	bool statsEarly_ = false;
++	bool lscCopyEnabled_ = true;
++	unsigned int lscBlack_ = 0;
++	std::array<std::array<uint16_t, 4>, DebayerParams::kLscGridWidth * DebayerParams::kLscGridHeight> lscGains_{};
++
+ 	debayerFn debayer0_;
+ 	debayerFn debayer1_;
+ 	debayerFn debayer2_;
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..66481db 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -127,6 +127,9 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	textureUniformStrideFactor_ = glGetUniformLocation(programId_, "stride_factor");
+ 	textureUniformBayerFirstRed_ = glGetUniformLocation(programId_, "tex_bayer_first_red");
+ 	textureUniformProjMatrix_ = glGetUniformLocation(programId_, "proj_matrix");
++	textureUniformFold_ = glGetUniformLocation(programId_, "fold");
++	lscUniformTexture_ = glGetUniformLocation(programId_, "lsc");
++	lscUniformOn_ = glGetUniformLocation(programId_, "lsc_on");
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -143,6 +146,40 @@ int DebayerEGL::getShaderVariableLocations(void)
+ 	return 0;
+ }
+ 
++/*
++ * Packed rows whose stride the GPU can't import (Adreno needs pitches of a
++ * multiple of 64 bytes; CSI-2 receivers often give stride = width x 5 / 4)
++ * would be copied into a texture every frame. Import K rows as one row of
++ * RGBA texels instead, with K the smallest that aligns the pitch, divides
++ * the height and keeps the texture within GL's limit.
++ */
++void DebayerEGL::chooseFold(std::vector<std::string> &shaderEnv)
++{
++	constexpr unsigned int kPitchAlign = 64;
++	constexpr unsigned int kMaxTexture = 16384;
++	const unsigned int stride = inputConfig_.stride;
++
++	fold_ = 1;
++	if (stride % kPitchAlign == 0 || getenv("PRO1X_NOFOLD"))
++		return;
++
++	for (unsigned int k = 2; k <= 16; k *= 2) {
++		if ((stride * k) % kPitchAlign || (stride * k) % 4 ||
++		    stride * k / 4 > kMaxTexture)
++			continue;
++
++		fold_ = k;
++		foldRows_ = height_ / k / 4 * 4;
++		glFormat_ = GL_RGBA;
++		bytesPerPixel_ = 1;
++		egl_.pushEnv(shaderEnv, "#define FOLD");
++		LOG(Debayer, Info) << "Input rows of " << stride << " bytes imported "
++				   << k << " at a time, " << foldRows_ * k << " of "
++				   << height_;
++		return;
++	}
++}
++
+ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat)
+ {
+ 	std::vector<std::string> shaderEnv;
+@@ -231,6 +268,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 			fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
++			chooseFold(shaderEnv);
+ 		}
+ 		break;
+ 	case libcamera::formats::SBGGR12_CSI2P:
+@@ -247,6 +285,7 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 			fragmentShaderData = bayer_1x_packed_frag;
+ 			vertexShaderData = identity_vert;
+ 			shaderStridePixels_ = width_;
++			chooseFold(shaderEnv);
+ 		}
+ 		break;
+ 	};
+@@ -340,10 +379,24 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	window_.height = outputCfg.size.height;
+ 
+ 	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * The statistics of what the picture shows: the shader scales the
++	 * input (its native output size) to the output, cropping to the
++	 * output's shape, about the centre. The window was the output's size
++	 * at the input's top left corner: with a viewfinder smaller than the
++	 * input, exposure, white balance and focus saw only that corner.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	{
++		const double scale = std::max(static_cast<double>(outputSize_.width) /
++						      nativeOutputSize_.width,
++					      static_cast<double>(outputSize_.height) /
++						      nativeOutputSize_.height);
++		const unsigned int w = std::min<unsigned int>(outputSize_.width / scale,
++							      inputCfg.size.width);
++		const unsigned int h = std::min<unsigned int>(outputSize_.height / scale,
++							      inputCfg.size.height);
++		stats_->setWindow(Rectangle((inputCfg.size.width - w) / 2,
++					    (inputCfg.size.height - h) / 2, w, h));
++	}
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+@@ -399,10 +452,12 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * equal to the stride.
+ 	 */
+ 	GLfloat firstRed[] = { firstRed_x_, firstRed_y_ };
++	/* A folded import maps the picture onto the rows it has. */
++	const unsigned int rows = fold_ > 1 ? foldRows_ * fold_ : height_;
+ 	GLfloat imgSize[] = { (GLfloat)width_,
+-			      (GLfloat)height_ };
++			      (GLfloat)rows };
+ 	GLfloat Step[] = { static_cast<float>(bytesPerPixel_) / (inputConfig_.stride - 1),
+-			   1.0f / (height_ - 1) };
++			   1.0f / (rows - 1) };
+ 	GLfloat Stride = (GLfloat)width_ / (shaderStridePixels_ / bytesPerPixel_);
+ 	/*
+ 	 * Scale the output size from the native size the algorithm produces for
+@@ -462,6 +517,12 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniform2fv(textureUniformStep_, 1, Step);
+ 	glUniform1f(textureUniformStrideFactor_, Stride);
+ 	glUniformMatrix4fv(textureUniformProjMatrix_, 1, GL_FALSE, projMatrix);
++	if (fold_ > 1) {
++		GLfloat fold[] = { (GLfloat)fold_, (GLfloat)inputConfig_.stride,
++				   (GLfloat)(inputConfig_.stride * fold_ / 4),
++				   (GLfloat)foldRows_ };
++		glUniform4fv(textureUniformFold_, 1, fold);
++	}
+ 
+ 	LOG(Debayer, Debug) << "vertexIn " << attributeVertex_ << " textureIn " << attributeTexture_
+ 			    << " tex_y " << textureUniformBayerDataIn_
+@@ -502,11 +563,61 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * Contrast
+ 	 */
+ 	glUniform1f(contrastExpUniformDataIn_, params.contrastExp);
++
++	/* Lens shading, on texture unit 2. */
++	updateLsc(params);
++	if (lscUniformOn_ >= 0)
++		glUniform1f(lscUniformOn_, lscValid_ && params.lscEnabled ? 1.0f : 0.0f);
++	if (lscUniformTexture_ >= 0 && lscTexture_) {
++		glActiveTexture(GL_TEXTURE2);
++		glBindTexture(GL_TEXTURE_2D, lscTexture_);
++		glUniform1i(lscUniformTexture_, 2);
++	}
+ 	LOG(Debayer, Debug) << " contrastExpUniformDataIn_ " << contrastExpUniformDataIn_ << " data " << params.contrastExp;
+ 
+ 	return;
+ }
+ 
++/*
++ * The lens shading grid as a 17x13 RGBA texture (R, the mean of the greens,
++ * B), each gain / 4 in 8 bits; sampled with linear filtering, so the
++ * shader gets the same bilinear interpolation the CPU path computes.
++ */
++void DebayerEGL::updateLsc(const DebayerParams &params)
++{
++	constexpr unsigned int gw = DebayerParams::kLscGridWidth;
++	constexpr unsigned int gh = DebayerParams::kLscGridHeight;
++
++	if (!params.lscEnabled || (lscValid_ && params.lscGains == lscGains_))
++		return;
++
++	std::array<uint8_t, gw * gh * 4> texels;
++	for (unsigned int i = 0; i < gw * gh; i++) {
++		const auto &g = params.lscGains[i];
++		auto pack = [](unsigned int q10) {
++			return static_cast<uint8_t>(std::min(q10 * 255 / 4096, 255u));
++		};
++		texels[4 * i] = pack(g[0]);
++		texels[4 * i + 1] = pack((g[1] + g[2]) / 2);
++		texels[4 * i + 2] = pack(g[3]);
++		texels[4 * i + 3] = 255;
++	}
++
++	if (!lscTexture_)
++		glGenTextures(1, &lscTexture_);
++	glActiveTexture(GL_TEXTURE2);
++	glBindTexture(GL_TEXTURE_2D, lscTexture_);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, gw, gh, 0, GL_RGBA, GL_UNSIGNED_BYTE,
++		     texels.data());
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++	lscGains_ = params.lscGains;
++	lscValid_ = true;
++}
++
+ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optional<MappedFrameBuffer> *inMapped, std::optional<DmaSyncer> *inDmaSyncer)
+ {
+ 	const SharedFD &fd = input->planes()[0].fd;
+@@ -527,7 +638,10 @@ eGLImage *DebayerEGL::getCachedInputFrameBuffer(FrameBuffer *input, std::optiona
+ 			LOG(Debayer, Debug) << "Input cache " << inputBufferCount_ << " exceeded evicted entry";
+ 		}
+ 
+-		eglImageInCache_.emplace_back(fd, std::make_unique<eGLImage>(glFormat_, inputConfig_.stride / bytesPerPixel_, height_, inputConfig_.stride, GL_TEXTURE0, 0));
++		if (fold_ > 1)
++			eglImageInCache_.emplace_back(fd, std::make_unique<eGLImage>(glFormat_, inputConfig_.stride * fold_ / 4, foldRows_, inputConfig_.stride * fold_, GL_TEXTURE0, 0));
++		else
++			eglImageInCache_.emplace_back(fd, std::make_unique<eGLImage>(glFormat_, inputConfig_.stride / bytesPerPixel_, height_, inputConfig_.stride, GL_TEXTURE0, 0));
+ 		eglImageIn = eglImageInCache_.back().second.get();
+ 
+ 		if (egl_.createInputDMABufTexture2D(*eglImageIn, input->planes()[0].fd.get()) == 0)
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..dd424a6 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -9,6 +9,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <deque>
+ #include <memory>
+ #include <stdint.h>
+@@ -65,6 +66,7 @@ private:
+ 	static int getInputConfig(PixelFormat inputFormat, DebayerInputConfig &config);
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
++	void chooseFold(std::vector<std::string> &shaderEnv);
+ 	int getShaderVariableLocations();
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+@@ -93,6 +95,9 @@ private:
+ 	GLint textureUniformStrideFactor_;
+ 	GLint textureUniformBayerFirstRed_;
+ 	GLint textureUniformProjMatrix_;
++	GLint textureUniformFold_;
++	GLint lscUniformTexture_;
++	GLint lscUniformOn_;
+ 
+ 	GLint textureUniformBayerDataIn_;
+ 
+@@ -120,6 +125,24 @@ private:
+ 	GLint glFormat_;
+ 	unsigned int bytesPerPixel_;
+ 	uint32_t shaderStridePixels_;
++	/*
++	 * Raw rows per texture row: packed rows of a stride the GPU can't
++	 * import (not a multiple of 64 bytes) are imported several at a time,
++	 * as RGBA texels, and the shader finds its bytes in them.
++	 */
++	unsigned int fold_ = 1;
++	/*
++	 * Texture rows of a folded import: the GPU wants the buffer to cover
++	 * a height rounded up to 4 rows, so the last few raw rows may be left
++	 * out (the picture is mapped onto the rows imported).
++	 */
++	unsigned int foldRows_ = 0;
++
++	/* Lens shading: the grid as a small texture, linearly interpolated. */
++	GLuint lscTexture_ = 0;
++	bool lscValid_ = false;
++	std::array<std::array<uint16_t, 4>, DebayerParams::kLscGridWidth * DebayerParams::kLscGridHeight> lscGains_{};
++	void updateLsc(const DebayerParams &params);
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index c73a16c..18bcc77 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -176,6 +176,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 					    metadataReady.emit(frame, metadata);
+ 				    });
+ 	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
++	ipa_->setFocusPosition.connect(this, &SoftwareIsp::setFocusPos);
+ 
+ 	debayer_->moveToThread(&ispWorkerThread_);
+ }
+@@ -441,6 +442,11 @@ void SoftwareIsp::setSensorCtrls(const ControlList &sensorControls)
+ 	setSensorControls.emit(sensorControls);
+ }
+ 
++void SoftwareIsp::setFocusPos(int32_t position)
++{
++	setFocusPosition.emit(position);
++}
++
+ void SoftwareIsp::statsReady(uint32_t frame, uint32_t bufferId)
+ {
+ 	ispStatsReady.emit(frame, bufferId);
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..f3cd4e5 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,9 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++#include <cstdlib>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -171,22 +174,69 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
+ static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
+ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
+-#define SWSTATS_START_LINE_STATS(pixel_t) \
+-	pixel_t r, g, g2, b;              \
+-	uint64_t yVal;                    \
+-                                          \
+-	uint64_t sumR = 0;                \
+-	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;
+-
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+-	sumR += r;                         \
+-	sumG += g;                         \
+-	sumB += b;                         \
+-                                           \
+-	yVal = r * kRedYMul;               \
+-	yVal += g * kGreenYMul;            \
+-	yVal += b * kBlueYMul;             \
++/* Raw 8 bit level at which a sample counts as clipped (zone statistics). */
++static constexpr unsigned int kSaturationLevel = 250;
++/* Differences up to these are taken for noise (sharpness statistics). */
++static constexpr int kSharpCoreH = 4;
++static constexpr int kSharpCoreD = 3;
++
++#define SWSTATS_START_LINE_STATS(pixel_t)                                   \
++	pixel_t r, g, g2, b;                                                \
++	uint64_t yVal;                                                      \
++                                                                            \
++	uint64_t sumR = 0;                                                  \
++	uint64_t sumG = 0;                                                  \
++	uint64_t sumB = 0;                                                  \
++                                                                            \
++	SwIspStats::Zone *zoneRow =                                         \
++		&stats.zones[zoneRow_[y - window_.y] * SwIspStats::kZonesX]; \
++	const uint8_t *zoneCol = zoneCol_.data();                           \
++	int prevGs = -1;
++
++/*
++ * Per sample: the zone statistics from the 8 bit values (both greens kept
++ * apart for the sharpness), then the frame sums and the histogram as before.
++ */
++#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                     \
++	{                                                                      \
++		const int r8 = r / (div), g8 = g / (div);                      \
++		const int g28 = g2 / (div), b8 = b / (div);                    \
++		const int gs = g8 + g28;                                       \
++		SwIspStats::Zone &zone = zoneRow[*zoneCol++];                  \
++                                                                               \
++		zone.count++;                                                  \
++		if (r8 >= static_cast<int>(kSaturationLevel) ||                \
++		    g8 >= static_cast<int>(kSaturationLevel) ||                \
++		    g28 >= static_cast<int>(kSaturationLevel) ||               \
++		    b8 >= static_cast<int>(kSaturationLevel)) {                \
++			zone.saturated++;                                      \
++		} else {                                                       \
++			zone.r += r8;                                          \
++			zone.g += gs;                                          \
++			zone.b += b8;                                          \
++		}                                                              \
++                                                                               \
++		if (prevGs >= 0) {                                             \
++			const int dh = std::abs(gs - prevGs) - kSharpCoreH;    \
++			if (dh > 0)                                            \
++				zone.sharpH += dh * dh;                        \
++		}                                                              \
++		prevGs = gs;                                                   \
++                                                                               \
++		const int dd = std::abs(g8 - g28) - kSharpCoreD;               \
++		if (dd > 0)                                                    \
++			zone.sharpD += dd * dd;                                \
++	}                                                                      \
++                                                                               \
++	g = (g + g2) / 2;                                                      \
++                                                                               \
++	sumR += r;                                                             \
++	sumG += g;                                                             \
++	sumB += b;                                                             \
++                                                                               \
++	yVal = r * kRedYMul;                                                   \
++	yVal += g * kGreenYMul;                                                \
++	yVal += b * kBlueYMul;                                                 \
+ 	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+@@ -194,7 +244,7 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	stats.sum_.g() += sumG;     \
+ 	stats.sum_.b() += sumB;
+ 
+-void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x;
+ 	const uint8_t *src1 = src[2] + window_.x;
+@@ -211,7 +261,6 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
+-		g = (g + g2) / 2;
+ 
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+@@ -219,7 +268,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+ 	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
+@@ -236,7 +285,6 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
+-		g = (g + g2) / 2;
+ 
+ 		/* divide Y by 4 for 10 -> 8 bpp value */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(4)
+@@ -245,7 +293,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+ 	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
+@@ -262,7 +310,6 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
+-		g = (g + g2) / 2;
+ 
+ 		/* divide Y by 16 for 12 -> 8 bpp value */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(16)
+@@ -271,7 +318,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
+ 	const uint8_t *src1 = src[2] + window_.x * 5 / 4;
+@@ -289,7 +336,6 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		g = src0[x + 1];
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+-		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+@@ -297,7 +343,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
+ 	const uint8_t *src1 = src[2] + window_.x * 5 / 4;
+@@ -315,7 +361,6 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		b = src0[x + 1];
+ 		r = src1[x];
+ 		g2 = src1[x + 1];
+-		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+@@ -323,7 +368,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
+ 	const uint8_t *src1 = src[2] + window_.x * 3 / 2;
+@@ -341,7 +386,6 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
+-		g = (g + g2) / 2;
+ 
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+@@ -349,7 +393,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], unsigned int y, SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
+ 	const uint8_t *src1 = src[2] + window_.x * 3 / 2;
+@@ -367,7 +411,6 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		r = src1[x];
+ 		g2 = src1[x + 1];
+ 
+-		g = (g + g2) / 2;
+ 
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+@@ -392,6 +435,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
++		s.zones.fill({});
+ 	}
+ }
+ 
+@@ -409,13 +453,27 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
++		sharedStats_->zones.fill({});
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
++			for (unsigned int j = 0; j < s.zones.size(); j++) {
++				SwIspStats::Zone &z = sharedStats_->zones[j];
++				const SwIspStats::Zone &t = s.zones[j];
++
++				z.r += t.r;
++				z.g += t.g;
++				z.b += t.b;
++				z.count += t.count;
++				z.saturated += t.saturated;
++				z.sharpH += t.sharpH;
++				z.sharpD += t.sharpD;
++			}
+ 		}
+ 
+ 		sharedStats_->sum_ >>= sumShift_;
++		sharedStats_->lscApplied = lscApplied_;
+ 	}
+ 
+ 	sharedStats_->valid = valid;
+@@ -570,6 +628,29 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
+ 	window_.width &= ~(patternSize_.width - 1);
+ 	window_.height &= ~(patternSize_.height - 1);
++
++	/*
++	 * Above about 6 MP, every eighth pair of lines rather than every
++	 * second: still about a thousand samples a zone, a quarter of the
++	 * time (the GPU path reads them from the camera's buffer, uncached).
++	 */
++	if (patternSize_.height == 2)
++		ySkipMask_ = window_.width * window_.height > 6000000 ? 0x0e : 0x02;
++
++	/*
++	 * Zone of each sample of a line (every line function samples one 2x2
++	 * block out of every 4 pixels) and of each line of the window.
++	 */
++	const unsigned int samples = window_.width / 4;
++	zoneCol_.resize(samples + 1);
++	for (unsigned int i = 0; i < zoneCol_.size(); i++)
++		zoneCol_[i] = std::min(i * SwIspStats::kZonesX / std::max(samples, 1u),
++				       SwIspStats::kZonesX - 1);
++
++	zoneRow_.resize(window_.height + 2);
++	for (unsigned int i = 0; i < zoneRow_.size(); i++)
++		zoneRow_[i] = std::min(i * SwIspStats::kZonesY / std::max(window_.height, 1u),
++				       SwIspStats::kZonesY - 1);
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -589,7 +670,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+-		(this->*stats0_)(linePointers, stats_[0]);
++		(this->*stats0_)(linePointers, window_.y + y, stats_[0]);
+ 		src += stride_ * 2;
+ 	}
+ }
+diff --git a/src/libcamera/stream.cpp b/src/libcamera/stream.cpp
+index be0c80c..bdff3ea 100644
+--- a/src/libcamera/stream.cpp
++++ b/src/libcamera/stream.cpp
+@@ -136,7 +136,7 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 	 * from v4l2 documentation and source code as well as lists of
+ 	 * common frame sizes.
+ 	 */
+-	static const std::array<Size, 53> rangeDiscreteSizes = {
++	static const std::array<Size, 55> rangeDiscreteSizes = {
+ 		Size(160, 120),
+ 		Size(240, 160),
+ 		Size(320, 240),
+@@ -167,6 +167,7 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		Size(1600, 1200),
+ 		Size(1600, 900),
+ 		Size(1680, 1050),
++		Size(1912, 1080), /* Pro1X: largest the CPU debayer makes from a 1920x1080 mode */
+ 		Size(1920, 1080),
+ 		Size(1920, 1200),
+ 		Size(2048, 1080),
+@@ -183,6 +184,7 @@ std::vector<Size> StreamFormats::sizes(const PixelFormat &pixelformat) const
+ 		Size(3200, 2400),
+ 		Size(3440, 1440),
+ 		Size(3840, 1080),
++		Size(3992, 3000), /* Pro1X: largest the CPU debayer makes from a 4000x3000 mode */
+ 		Size(3840, 1600),
+ 		Size(3840, 2160),
+ 		Size(3840, 2400),

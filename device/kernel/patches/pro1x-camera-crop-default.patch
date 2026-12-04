@@ -1,0 +1,50 @@
+From: nyymi
+Subject: [PATCH] media: imx582, s5k4h7: the default crop is the whole array
+
+Both drivers gave the current mode's crop as V4L2_SEL_TGT_CROP_DEFAULT,
+which libcamera reads as the active pixel area: the area then changed with
+the mode set before the camera was opened (7936x4320 after the 1080p mode),
+and the mode's crop came out relative to it with negative offsets.
+---
+diff --git a/drivers/media/i2c/imx582.c b/drivers/media/i2c/imx582.c
+index 0dfe7ac..e1852cc 100644
+--- a/drivers/media/i2c/imx582.c
++++ b/drivers/media/i2c/imx582.c
+@@ -1230,10 +1230,15 @@ static int imx582_get_selection(struct v4l2_subdev *sd,
+ 				struct v4l2_subdev_selection *sel)
+ {
+ 	switch (sel->target) {
+-	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP:
+ 		sel->r = *v4l2_subdev_state_get_crop(state, 0);
+ 		break;
++	/*
++	 * The default crop is the whole array, whatever the mode: libcamera
++	 * takes it for the active area, the frame of reference of the mode's
++	 * crop (lens shading) and of AfWindows.
++	 */
++	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+ 	case V4L2_SEL_TGT_NATIVE_SIZE:
+ 		sel->r.top = 0;
+diff --git a/drivers/media/i2c/s5k4h7.c b/drivers/media/i2c/s5k4h7.c
+index b6f2aa4..e4bf3d6 100644
+--- a/drivers/media/i2c/s5k4h7.c
++++ b/drivers/media/i2c/s5k4h7.c
+@@ -537,10 +537,15 @@ static int s5k4h7_get_selection(struct v4l2_subdev *sd,
+ 				struct v4l2_subdev_selection *sel)
+ {
+ 	switch (sel->target) {
+-	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP:
+ 		sel->r = *v4l2_subdev_state_get_crop(state, 0);
+ 		break;
++	/*
++	 * The default crop is the whole array, whatever the mode: libcamera
++	 * takes it for the active area, the frame of reference of the mode's
++	 * crop (lens shading) and of AfWindows.
++	 */
++	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+ 	case V4L2_SEL_TGT_NATIVE_SIZE:
+ 		sel->r.top = 0;

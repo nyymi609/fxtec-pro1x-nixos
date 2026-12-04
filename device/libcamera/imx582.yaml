@@ -1,15 +1,120 @@
-# libcamera 0.7 software ISP tuning for the Pro1X imx582.
-# Only BlackLevel and Ccm read tuning data; Awb, Adjust and Agc use fixed constants.
+# SPDX-License-Identifier: CC0-1.0
+#
+# Software ISP tuning for the F(x)tec Pro1X rear camera: Sony IMX582 behind a
+# DW9800 voice coil lens, module EEPROM at CCI bus 2, 0x50 (at24 nvmem).
+%YAML 1.1
+---
 version: 1
 algorithms:
+  # The module's factory calibration: read first, the others use it. Offsets
+  # decimal (hex in the comments); each section a flag byte, data, then at the
+  # checksum offset (sum of the data % 255) + 1.
+  - Otp:
+      path: /sys/bus/nvmem/devices/2-00502/nvmem
+      # 0x10: R/Gr, B/Gr, Gb/Gr x 1024 under the module maker's light
+      whiteBalance: { flag: 16, start: 17, end: 29, checksum: 31 }
+      # 0x20: 17 x 13 points over the pixel array, R Gr Gb B, 1023 at the brightest
+      shading: { flag: 32, start: 33, end: 1801, checksum: 1807,
+                 width: 17, height: 13, max: 1023 }
+      # 0x710: macro code, infinity code
+      focus: { flag: 1808, start: 1809, end: 1813, checksum: 1823 }
   - BlackLevel:
-      # 16-bit value, libcamera uses it >> 8. 4096 = 16/255, matching the sensor helper.
+      # 64 at 10 bits
       blackLevel: 4096
+  - Lsc:
+      # Share of the brightness falloff corrected, by total gain: full
+      # correction quadruples the corners' noise. Colour always in full.
+      luminanceStrength: [ 1.0, 0.9, 4.0, 0.8, 12.0, 0.65, 32.0, 0.5 ]
+      maxGain: 4.0
   - Awb:
-  # Needs a calibrated matrix to be useful; add per colour temperature (K) rows:
-  # - Ccm:
-  #     ccms:
-  #       - ct: 6500
-  #         ccm: [ 1, 0, 0,  0, 1, 0,  0, 0, 1 ]
+      # Raw R/G, B/G of grey by colour temperature. Shape of a Sony sensor's
+      # curve, through this module type's factory reference at 5000 K; the
+      # module's own reference (Otp) moves it at run time.
+      ctCurve: [ 2000, 1.179, 0.197,
+                 2360, 0.978, 0.268,
+                 2875, 0.812, 0.363,
+                 3635, 0.691, 0.484,
+                 4660, 0.574, 0.588,
+                 5579, 0.525, 0.636,
+                 6125, 0.509, 0.657,
+                 6671, 0.499, 0.679,
+                 7217, 0.491, 0.701,
+                 10000, 0.464, 0.780 ]
+      calibrationCt: 5000
+      greyThreshold: 0.08
+      transverseNeg: 0.04
+      transversePos: 0.05
+      speed: 0.25
+  # Qualcomm's colour correction (cc13) for this module, from the stock vendor
+  # partition (com.qti.tuned.lce_imx582.bin), the set for normal light; each
+  # matrix the middle of its range. From the fxtec-pro1x-guix port.
+  - Ccm:
+      ccms:
+        - ct: 2275
+          ccm: [ 1.7678, -0.5485, -0.2194,
+                -0.4910,  1.4456,  0.0454,
+                -0.4216, -0.8363,  2.2579 ]
+        - ct: 3025
+          ccm: [ 1.7084, -0.6534, -0.0551,
+                -0.2776,  1.2349,  0.0427,
+                -0.1214, -1.0338,  2.1553 ]
+        - ct: 4100
+          ccm: [ 1.5919, -0.7385,  0.1466,
+                -0.2534,  1.3775, -0.1241,
+                 0.1252, -0.9807,  1.8555 ]
+        - ct: 5150
+          ccm: [ 1.3496, -0.2878, -0.0618,
+                -0.1292,  1.1941, -0.0650,
+                 0.0652, -0.6676,  1.6024 ]
+        - ct: 6350
+          ccm: [ 1.3727, -0.3210, -0.0517,
+                -0.0971,  1.2135, -0.1164,
+                 0.0829, -0.6625,  1.5796 ]
+      # Less colour at high gain, where chroma noise makes colour blotches.
+      lowLightSaturation: [ 1.0, 1.0, 8.0, 1.0, 16.0, 0.85, 64.0, 0.6 ]
   - Adjust:
   - Agc:
+      relativeLuminanceTarget: 0.16
+      AeConstraintMode:
+        ConstraintNormal:
+          # The brightest 2% at least half way up: dark scenes with a few
+          # lights don't end up murky.
+          lower: { qLo: 0.98, qHi: 1.0, yTarget: 0.5 }
+        ConstraintHighlight:
+          lower: { qLo: 0.98, qHi: 1.0, yTarget: 0.5 }
+          upper: { qLo: 0.98, qHi: 1.0, yTarget: 0.8 }
+      # Time first up to a flicker period, then gain and time in turn; short
+      # keeps motion sharp, long keeps noise low.
+      AeExposureMode:
+        ExposureNormal:
+          exposureTime: [ 10000, 20000, 30000, 40000, 66666 ]
+          gain: [ 1.0, 2.0, 4.0, 6.0, 8.0 ]
+        ExposureShort:
+          exposureTime: [ 5000, 10000, 20000, 30000 ]
+          gain: [ 1.0, 2.0, 6.0, 10.0 ]
+        ExposureLong:
+          exposureTime: [ 20000, 40000, 66666, 100000 ]
+          gain: [ 1.0, 2.0, 4.0, 8.0 ]
+      # Viewfinder: 30 fps, down to 15 fps in the dark.
+      frameDurationLimits: [ 33333, 66666 ]
+      # Mains at 50 Hz.
+      flickerPeriod: 10000
+      maxDigitalGain: 4.0
+      # Rough, from the phone's light sensor in a lit room: lux at an exposure.
+      lux:
+        referenceExposureTime: 10000
+        referenceAnalogueGain: 1.0
+        referenceDigitalGain: 1.0
+        referenceY: 0.2
+        referenceLux: 800
+  - Af:
+      # The factory calibration's macro distance: 10 cm.
+      macroDioptres: 10.0
+      rangeMargin: 0.5
+      # The sharpness peak is 1-2.5 dioptres wide; the fit finds its top.
+      coarseStep: 1.2
+      climbStep: 0.6
+      settleFrames: 2
+      maxChange: 0.3
+      maxMove: 128
+...

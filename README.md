@@ -27,9 +27,9 @@ Calls                           Works   UCM "Voice Call" verb + q6voice kernel d
 SMS                             Works
 Mobile data                     Works
 GPS                             Untested
-Rear camera (IMX582)            Works   12 MP, autofocus; no 48 MP mode
+Rear camera (IMX582)            Works   12 MP, continuous/tap autofocus, lens shading from its EEPROM; no 48 MP mode
 Front camera (S5K4H7)           Works
-Camera controls                 Partly  software ISP: contrast/gamma only, no exposure/ISO/WB
+Camera controls                 Works   shutter, ISO, white balance (by temperature), focus, EV; RAW (DNG)
 Torch / flash LED               Works
 Vibration motor                 Works   AW86224, strength tunable
 Battery level                   Works   ADC-based estimate, not a real fuel gauge
@@ -46,9 +46,9 @@ SD card, video codecs           Untested
 
 ```
 flake.nix               outputs: nixosModules, nixosConfigurations, packages, lib
-overlay.nix             pro1x-kernel / -firmware / -uboot / -audio / -libcamera, patched phoc
+overlay.nix             pro1x-kernel / -firmware / -uboot / -audio / -libcamera / -camera, patched phoc
 device/                 distro-independent: kernel patches + config, UCM, keyd, udev, libcamera, sensor files
-packages/               Nix packages (kernel, uboot, firmware, audio, cameractrl)
+packages/               Nix packages (kernel, uboot, firmware, audio, camera, cameractrl)
 modules/                NixOS modules (hardware, audio, camera, keyboard, modem, sensors, usb-network, encryption)
 hosts/                  minimal (console + ssh) and phosh
 lib/                    boot image / flash script builders (mkArtifacts)
@@ -236,7 +236,7 @@ Options of this flake's modules:
 | `pro1x.verbose` | off | earlycon on the debug UART, debug logging |
 | `pro1x.usbNetwork.enable` / `.address` | on / `172.16.42.1/24` | Ethernet over the USB gadget with a DHCP server |
 | `pro1x.audio.enable` | off | PipeWire, UCM profile, voice call session |
-| `pro1x.camera.enable` | off | patched libcamera (software ISP), Snapshot, `cameractr` |
+| `pro1x.camera.enable` | off | patched libcamera (software ISP + Pro1X IPA), the camera app, `cameractr` |
 | `pro1x.modem.enable` / `.verbose` | off | tqftpserv, rmtfs, ModemManager |
 | `pro1x.keyboard.enable` | on | Finnish `nodeadkeys` layout and keyd Fn layer |
 | `pro1x.sensors.enable` | off | ADSP sensors through hexagonrpcd + iio-sensor-proxy |
@@ -333,10 +333,22 @@ amber, `brightnessctl -l` lists them). Write a brightness to turn the torch on:
 
 ### Camera
 
-`pro1x.camera.enable` points WirePlumber at a libcamera patched with the two sensors
-(`device/libcamera/`). Tuning is limited to what libcamera's software ISP offers (contrast, gamma).
-Rear lens focus: `tools/cam-focus.sh 0..1023` (about 100 = 1 m, higher = closer) while a
-camera app is open on the rear camera.
+`pro1x.camera.enable` installs the camera app and points WirePlumber at the patched libcamera
+(`device/libcamera/`, its README says what the patches do). There is no hardware ISP under
+mainline: libcamera's software ISP debayers the raw frames, on the GPU in the camera app, and
+the Pro1X IPA runs exposure, white balance, colour, lens shading and autofocus from per-zone
+statistics and the rear module's factory calibration (its EEPROM, readable through a udev rule).
+
+The camera app (`packages/camera`, run `pro1x-camera-open`, or Camera in a launcher) works the
+same under any Wayland desktop (Phosh, Sway, others): photos from the raw stream without a mode
+switch (JPEG, RAW+JPEG or RAW as DNG), video in H.264 on the phone's encoder, Night modes
+(stacked or long exposures), the values in use always shown with a slider for each (shutter,
+ISO, white balance, focus, EV), AUTO to put all back, tap to focus and meter, flash and torch,
+zoom, timer, rule of thirds. The last photo or video opens in mpv (or `PRO1X_CAMERA_VIEWER`).
+Other apps (Snapshot, through PipeWire) work too, with the same IPA but without its controls.
+
+Rear lens focus by hand: `tools/cam-focus.sh 0..1023` (infinity about 360, 10 cm about 832 on
+this unit's calibration) while a camera app is open on the rear camera.
 
 ### Sensors
 
@@ -443,3 +455,14 @@ as listed in `packages/kernel/default.nix`:
   from (a phone key, for one).
 - `pro1x-ath-country-ie-no-ir`: a 5 GHz hotspot beside a 5 GHz Wi-Fi network (the access
   point's country lifts no-IR).
+
+The camera app in `packages/camera` is the Guix port's (`device/camera`: the app, AGPL-3.0,
+and `pro1x-develop`, GPL-3.0-or-later) with its launcher `pro1x-camera-open`; moWerk's camera work
+on SailfishOS (moWerk's libcamera patches and his "small viewfinder, photo at full resolution"
+approach) shaped it. Here it was made independent of the desktop (it was Sway's), and given the
+always-shown manual values, the sliders, white balance by colour temperature, DNG output
+(`pro1x-dng`) and an unmirrored front camera. Its libcamerasrc patches, and the Qualcomm colour
+matrices in `device/libcamera/*.yaml` (read from the stock vendor partition), are also theirs.
+The IPA (`device/libcamera/libcamera-pro1x-*.patch`) follows the structure of libcamera's rkisp1
+and rkisp2 IPAs and uses libipa's algorithms; Dawndrums' write-up of the Divine D. camera
+pipeline (RKISP2 on an IMX586, this sensor's sibling) set the feature list to aim for.
