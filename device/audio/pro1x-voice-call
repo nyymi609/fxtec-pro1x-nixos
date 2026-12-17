@@ -35,6 +35,7 @@ start_keepers() {
   sink=$(pick sinks 'platform-sound.*Voice_Call')
   src=$(pick sources 'platform-sound.*Voice_Call')
   cur="$sink $src"
+  vol="" muted="" # each sink and source has its own
   [ -n "$sink" ] || return 1
   echo "keep-alive on $sink / $src"
   paplay --raw --device="$sink" --rate=48000 --format=s16le --channels=2 /dev/zero &
@@ -50,10 +51,50 @@ stop_keepers() {
   kp=""
 }
 
+# The keep-alive streams run on the current Voice Call sink and source; PipeWire
+# has one card profile per output ("Voice Call (Earpiece, Mic)", "Voice Call
+# (Mic, Speaker)"), so switching to the speaker in a call replaces them
 alive() {
   [ -n "$kp" ] || return 1
   for p in $kp; do kill -0 $p 2>/dev/null || return 1; done
   [ "$cur" = "$(pick sinks 'platform-sound.*Voice_Call') $(pick sources 'platform-sound.*Voice_Call')" ]
+}
+
+# Mute: in a call the microphone reaches the modem through the DSP, not through
+# PipeWire, so muting the Voice Call source changes nothing by itself. Follow
+# its mute state with the codec-to-DSP capture route (from the Guix port).
+muted=""
+follow_mute() {
+  [ -n "$src" ] || return 0
+  m=$(pactl get-source-mute "$src" 2>/dev/null | awk '{ print $2 }')
+  [ -n "$m" ] && [ "$m" != "$muted" ] || return 0
+  muted=$m
+  if [ "$m" = yes ]; then
+    amixer -c0 -q cset name='VoiceMMode1 Capture Mixer VA_CODEC_DMA_TX_0' 0
+  else
+    amixer -c0 -q cset name='VoiceMMode1 Capture Mixer VA_CODEC_DMA_TX_0' 1
+  fi
+  echo "microphone muted: $m"
+}
+
+# Volume: call audio runs in the DSP and passes no PipeWire stream, so the
+# volume keys (the sink's volume) change nothing. Follow that volume with the RX
+# macro's digital gain in dB; 84 is 0 dB, the level outside calls.
+vol=""
+set_gain() {
+  amixer -c0 -q cset name='RX_RX0 Digital Volume' "$1"
+  amixer -c0 -q cset name='RX_RX1 Digital Volume' "$1"
+}
+follow_volume() {
+  [ -n "$sink" ] || return 0
+  v=$(pactl get-sink-volume "$sink" 2>/dev/null | awk 'NR == 1 { sub(/%/, "", $5); print $5 }')
+  [ -n "$v" ] && [ "$v" != "$vol" ] || return 0
+  vol=$v
+  g=$(awk -v v="$v" 'BEGIN {
+    g = v > 0 ? 84 + 20 * log(v / 100) / log(10) : 0
+    print int((g < 0 ? 0 : g > 124 ? 124 : g) + 0.5) }')
+  set_gain "$g"
+  echo "volume $v%: gain $g"
 }
 
 # The DSP voice session (pro1x-voicepcm) is tied to the call: it was found to work when
@@ -66,7 +107,19 @@ calls() { # object paths of the calls that are not over, on one line
     awk '/\((dialing|ringing-in|ringing-out|active|held|waiting)\)/ { print $1 }' | sort | tr '\n' ' '
 }
 
+# The session goes on started ports: wait for the keep-alive streams to run.
+# One session opened before them had no sound from the other side (Guix port).
+wait_streams() {
+  for _ in $(seq 50); do
+    awk '/^state: RUNNING/ { n++ } END { exit n != 2 }' \
+      /proc/asound/card0/pcm0p/sub0/status /proc/asound/card0/pcm1c/sub0/status && return 0
+    sleep 0.1
+  done
+  echo "keep-alive streams not running after 5 s"
+}
+
 start_pcm() {
+  wait_streams
   pro1x-voicepcm &
   vp="$!"
   echo "voice session started"
@@ -81,7 +134,7 @@ stop_pcm() {
   vp=""
 }
 
-trap 'stop_keepers; stop_pcm; rm -f "$pidfile"; exit 0' TERM INT
+trap 'stop_keepers; stop_pcm; set_gain 84; rm -f "$pidfile"; exit 0' TERM INT
 
 always=0
 if [ "${PRO1X_VOICE_ALWAYS:-0}" = 1 ] || ! command -v mmcli >/dev/null 2>&1; then
@@ -90,6 +143,9 @@ fi
 
 while :; do
   if ! alive; then
+    # A session that loses its codec port (the keep-alive stream closes when the
+    # output changes) stays silent when the port comes back: restart it too
+    stop_pcm
     stop_keepers
     sleep 1
     start_keepers || true
@@ -105,13 +161,19 @@ while :; do
   for c in $now; do
     case " $sig " in *" $c "*) ;; *) added=1 ;; esac
   done
-  if [ "$added" = 1 ]; then
-    stop_pcm
-    start_pcm # a new call: (re)start the session
-  elif [ -z "$now" ] && [ -n "$vp" ]; then
-    stop_pcm # the last call ended
+  if [ "$added" = 1 ] || [ -z "$now" ]; then
+    stop_pcm # a new call restarts the session, the last one's end stops it
   fi
+  [ -n "$now" ] && [ -n "$kp" ] && [ -z "$vp" ] && start_pcm
   sig=$now
+
+  if [ -n "$vp" ]; then
+    follow_mute
+    follow_volume
+  elif [ -n "$vol" ]; then
+    set_gain 84 # no call: back to 0 dB for everything else
+    vol=""
+  fi
 
   if [ -n "$vp" ] && ! kill -0 "$vp" 2>/dev/null; then
     wait "$vp" 2>/dev/null
@@ -120,5 +182,6 @@ while :; do
     # no PCM to open (q6voice missing): nothing more to do in the always mode
     [ "$always" = 1 ] && exit 1
   fi
-  sleep 1
+  # Half a second in a call: how late an output switch or the mute button acts
+  if [ -n "$vp" ]; then sleep 0.5; else sleep 1; fi
 done

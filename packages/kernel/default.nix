@@ -37,6 +37,7 @@ let
     "ath-country-ie-no-ir" # a 5 GHz hotspot beside a 5 GHz Wi-Fi network
     "nfc" # the NFC controller (NXP NCI 2.0) on I2C1
     "nfc-init" # its stock start-up settings at each power-up (antenna supply, RF tuning)
+    "aw87339-pin-switch" # the speaker amplifiers off when the earpiece plays (SpkN OUT Switch works)
   ];
 
   # The 7.1 config plus what the 7.3 series needs, settled by the build's

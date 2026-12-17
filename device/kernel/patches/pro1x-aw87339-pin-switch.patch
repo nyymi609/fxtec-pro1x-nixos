@@ -1,0 +1,29 @@
+aw87339: an output driver, not a speaker widget, so the pin switch works
+
+The amplifier became a SND_SOC_DAPM_SPK widget for its power sequencing
+(powered up last, down first). A speaker widget is a DAPM end point: it is
+powered whenever its input is, whatever comes after it. So the card's
+"Spk0/Spk1 OUT Switch" pin switches no longer powered it down: with the
+earpiece (HPHL on, Spk OUT off) DAPM showed "Spk0 OUT: Off" and
+"Spk0 SPK PA: On", and the speakers played everything meant for the
+earpiece. An output driver is not an end point and is still sequenced
+late on power-up and early on power-down.
+
+diff --git a/sound/soc/codecs/aw87339.c b/sound/soc/codecs/aw87339.c
+index fb23e4c..448030e 100644
+--- a/sound/soc/codecs/aw87339.c
++++ b/sound/soc/codecs/aw87339.c
+@@ -150,7 +150,12 @@ static const struct snd_soc_dapm_widget aw87339_dapm_widgets[] = {
+ 	 * It switches on once the codec output has settled (POST_PMU) and off before the
+ 	 * codec powers down (PRE_PMD), so it never amplifies the codec's power transients.
+ 	 */
+-	SND_SOC_DAPM_SPK("SPK PA", aw87339_event),
++	/*
++	 * An output driver, not a speaker: a speaker widget is a DAPM end point, powered
++	 * whenever its input is, so the card's "SpkN OUT" pin switch could not turn it off.
++	 */
++	SND_SOC_DAPM_OUT_DRV_E("SPK PA", SND_SOC_NOPM, 0, 0, NULL, 0, aw87339_event,
++			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+ 	SND_SOC_DAPM_OUTPUT("OUT"),
+ };
+ 

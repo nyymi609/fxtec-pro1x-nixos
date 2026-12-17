@@ -8,6 +8,7 @@ final: prev: {
   pro1x-camera = final.callPackage ./packages/camera { libcamera = final.pro1x-libcamera; };
   pro1x-diag = final.callPackage ./packages/diag { };
   pro1x-xtra = final.callPackage ./packages/xtra { };
+  pro1x-81voltd = final.callPackage ./packages/81voltd { };
   pro1x-fingerprint = final.callPackage ./packages/fingerprint { };
 
   # libcamera with the Pro1X sensors (S5K4H7 front, IMX582 rear): sensor helpers
