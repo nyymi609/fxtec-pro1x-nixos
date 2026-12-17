@@ -96,10 +96,8 @@ in
       # Everything needed to reach UFS is built in (see device/kernel/pro1x.fragment).
       includeDefaultModules = false;
       compressor = "zstd";
-      systemd = {
-        enable = true;
-        tpm2.enable = false;
-      };
+      # systemd's (the only initrd since nixpkgs dropped the scripted one)
+      systemd.tpm2.enable = false;
     };
 
     # Boot: stock ABL -> U-Boot (boot_a) -> /boot/extlinux/extlinux.conf on the ext4
