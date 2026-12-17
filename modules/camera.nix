@@ -9,8 +9,12 @@
   config = lib.mkIf config.pro1x.camera.enable {
     # The camera device is created inside WirePlumber, which loads libcamera through
     # PipeWire's SPA plugin. Point it at the patched libcamera (same version and ABI
-    # as the stock one) instead of rebuilding PipeWire and everything above it.
-    systemd.user.services.wireplumber.environment.LD_LIBRARY_PATH = "${pkgs.pro1x-libcamera}/lib";
+    # as the stock one) instead of rebuilding PipeWire and everything above it. Only
+    # while the versions match: pro1x-libcamera is held at 0.7.2 (overlay.nix), a
+    # different soname from nixpkgs' 0.8.0, so PipeWire has the stock one for now.
+    systemd.user.services.wireplumber.environment = lib.mkIf
+      (pkgs.pro1x-libcamera.version == pkgs.libcamera.version)
+      { LD_LIBRARY_PATH = "${pkgs.pro1x-libcamera}/lib"; };
 
     # XDG user dirs: without ~/.config/user-dirs.dirs camera apps have no
     # Pictures/Videos folder to save into. Created once, never overwritten.

@@ -13,8 +13,16 @@ final: prev: {
   # libcamera with the Pro1X sensors (S5K4H7 front, IMX582 rear): sensor helpers
   # with the analogue gain model and black level, then the Pro1X software ISP
   # and IPA (device/libcamera/README.md). Kept under its own name so nothing
-  # else rebuilds.
+  # else rebuilds. Held at 0.7.2: 0.8.0 moved the software ISP's IPA
+  # (src/ipa/simple -> softisp) and brought its own lens shading and AGC/AWB,
+  # which the patches have yet to be ported to.
   pro1x-libcamera = prev.libcamera.overrideAttrs (old: {
+    version = "0.7.2";
+    src = final.fetchgit {
+      url = "https://git.libcamera.org/libcamera/libcamera.git";
+      rev = "v0.7.2";
+      hash = "sha256-vhFkeT1j2KKm+CVvGrtH5BEYJSEdaX7N7DRdA0a9EWk=";
+    };
     patches = (old.patches or [ ]) ++ [
       ./device/libcamera/s5k4h7-sensor.patch
       ./device/libcamera/imx582-sensor.patch
